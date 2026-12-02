@@ -5,12 +5,13 @@ Strat is your real-time strategic edge in high-stakes conversations.
 
 | Field | Value |
 | --- | --- |
-| **Document version** | 1.0 |
+| **Document version** | 1.0.1 |
 | **Date** | 2 December 2026 |
 | **Status** | Finalised for MVP implementation |
 | **Target platform** | Windows 11 native desktop (Windows 10 2004+ compatible) |
 | **Architecture style** | Local-first native Rust core + Tauri 2 stealth HUD + cloud reasoning |
 | **Supersedes / Consolidates** | `Strat_Optimization_Architecture_Addendum_v0.2.md` (retained as optimisation reference) |
+| **Changelog** | v1.0.1: Hardened audio DSP (clock drift via `ringbuf` + `rubato`, WASAPI silence zero-fill), 160→512 VAD alignment, CPU/DirectML split, pre-speech padding, shared `ort::Environment`, resident `llama-server` + GBNF grammar. |
 
 ---
 
@@ -38,7 +39,7 @@ The initial build and benchmark suite target this verified Windows 11 hardware p
 | --- | --- | --- |
 | **OS** | Windows 11 Home (Build `10.0.26300`, 64-bit) | Full support for `WDA_EXCLUDEFROMCAPTURE` (requires Win 10 2004+) and WASAPI loopback. |
 | **CPU** | Intel Core i5-13450HX (10 cores / 16 threads) | Plenty of headroom for Silero VAD, resampling, AEC3, and CPU ONNX classifiers. |
-| **GPU** | NVIDIA GeForce RTX 3050 6 GB Laptop + Intel UHD iGPU | Use **DirectML** via ONNX Runtime so GPU acceleration works across NVIDIA, AMD, and Intel GPUs without CUDA packaging bloat. Hard 6 GB VRAM ceiling requires lazy loading and idle unloading. |
+| **GPU** | NVIDIA GeForce RTX 3050 6 GB Laptop + Intel UHD iGPU | Reserve **DirectML** strictly for the optional heavy pass (`Parakeet TDT 0.6B`) so GPU acceleration works across NVIDIA, AMD, and Intel GPUs without CUDA packaging bloat or DirectML queue contention. Lightweight models (VAD, Moonshine, MiniLM) stay on CPU. |
 | **RAM** | 16 GB total | Tight under multitasking (browser + Meet + IDE). Keep resident memory lean; never hold multiple large models loaded at once. |
 | **Storage** | `C:` ~2.4 GB free; `D:` ~23.6 GB free | Install Rust build artifacts, ONNX/GGUF model weights, and document/session caches on `D:\Strat\`. Keep `C:` usage minimal. |
 | **Audio stack** | Realtek HD Audio (SST), NVIDIA HD Audio, Nahimic VAD / Easy Surround / Mirroring | Nahimic virtual audio enhancements can intercept or alter the default render endpoint. Spike 1 must validate WASAPI loopback with Nahimic enabled and disabled. |
@@ -70,20 +71,21 @@ Dependencies point inward: the HUD renders state and emits user actions, the Rus
 |  +-----------------------------------v------------------------------------+  |
 |  | Application Core (Rust - src-tauri)                                    |  |
 |  |                                                                        |  |
-|  |  [1] Audio Capture & DSP (cpal 0.16 + WebRTC AEC3)                     |  |
-|  |       Mic (near-end) --------+---> 16kHz f32 ---> AEC3 ---> Stream:YOU |  |
-|  |       WASAPI Loopback -------+---> 16kHz f32 ---> ref  ---> Stream:THEM|  |
+|  |  [1] Audio Capture & DSP (cpal 0.16 + ringbuf + rubato + WebRTC AEC3)  |  |
+|  |       Mic (master clk) -> ringbuf -> 16k f32 (10ms/160) -> AEC3 -> YOU |  |
+|  |       WASAPI Loopback -> ringbuf + rubato/0-fill -------> ref -> THEM  |  |
 |  |                                                                        |  |
-|  |  [2] VAD & Speech-to-Text (ort + ASR trait)                            |  |
-|  |       Silero VAD (per-stream, periodic reset)                          |  |
-|  |       -> Local: Moonshine Small Streaming ONNX (primary)               |  |
-|  |       -> Optional Local: Parakeet TDT 0.6B (DirectML)                  |  |
+|  |  [2] VAD & Speech-to-Text (Shared ort::Environment + ASR trait)        |  |
+|  |       160->512 Accumulator -> Silero VAD (CPU 1T, periodic reset)      |  |
+|  |       + 200-300ms Pre-Speech Ring Buffer (preserves onset syllables)   |  |
+|  |       -> Local Live: Moonshine Small Streaming ONNX (CPU)              |  |
+|  |       -> Optional Final Pass: Parakeet TDT 0.6B (DirectML exclusive)   |  |
 |  |       -> Cloud Fallback: Deepgram Nova-3 / AssemblyAI WebSocket        |  |
 |  |                                                                        |  |
 |  |  [3] Three-Level Local Gate                                            |  |
 |  |       L1: Deterministic rules (speaker, dedupe, acks, cooldowns)       |  |
-|  |       L2: Compact ONNX encoder classifier (MiniLM/DistilBERT)          |  |
-|  |       L2b: llama.cpp sidecar (Qwen3-0.6B Q4) ONLY on abstention        |  |
+|  |       L2: Compact ONNX encoder classifier (MiniLM, shared ort CPU)     |  |
+|  |       L2b: Resident llama-server (Qwen3-0.6B Q4 + GBNF) on abstention  |  |
 |  |                                                                        |  |
 |  |  [4] Context & Folder Snapshot Manager                                 |  |
 |  |       Local Folder -> Allowlist Parser -> Disk Cache (D:\Strat\cache)  |  |
@@ -150,27 +152,32 @@ Audio capture runs on a dedicated Rust thread using **cpal 0.16** (either direct
 
 - **System audio (remote party):** On Windows, opening a cpal input stream on `host.default_output_device()` automatically sets `AUDCLNT_STREAMFLAGS_LOOPBACK`. No Stereo Mix and no virtual cable drivers (VB-Cable) are required.
 - **Microphone (local user):** Opened simultaneously as an independent input stream on `host.default_input_device()`.
-- **Signal path:** Both streams run at their native hardware sample rate and channel count, then pass through a 129-tap windowed-sinc anti-aliased resampler to **16 kHz mono `f32`**. Keeping `f32` end-to-end avoids precision loss from repeated `i16` conversions.
+- **Signal path and 10 ms AEC3 framing:** Both streams run at their native hardware sample rate and channel count, write into lock-free ring buffers (`ringbuf`), and resample to **16 kHz mono `f32`** in strict **10 ms frames (160 samples)** for WebRTC AEC3. Keeping `f32` end-to-end avoids precision loss from repeated `i16` conversions.
+- **Clock drift compensation:** Because `cpal` opens the microphone and WASAPI loopback on two independent hardware clocks, the streams inevitably drift apart over time. Even a few milliseconds of slip breaks AEC3 echo cancellation. Use an adaptive resampler (`rubato`) that dynamically adjusts the resampling ratio slightly based on ring-buffer fill levels so both streams stay phase-aligned into AEC3's 160-sample ticks.
+- **Windows WASAPI loopback silence quirk:** On Windows, WASAPI loopback streams stop emitting callbacks whenever no system audio is playing. Never block the DSP loop waiting for a loopback frame to pair with a mic frame, or mic audio will stall during silence. **Treat the microphone callback as the master clock:** on every 10 ms mic tick, pop 160 samples from the loopback `ringbuf` if available, or feed 160 zero-filled samples (silence) into AEC3's far-end render stream when empty.
 - **Echo cancellation:** The loopback stream feeds WebRTC **AEC3** (`webrtc-apm.dll`, bundled in `src-tauri/resources/`) as the far-end reference, subtracting speaker bleed from the microphone before VAD/STT. If the DLL is unavailable, capture degrades gracefully with a logged warning and a software speaker-dominance gate.
 - **Deterministic attribution:** Because streams stay separated (`source: "user"` vs `source: "remote"`), Strat knows who spoke without running an expensive diarisation model.
-- **Non-blocking rule:** Audio callbacks write into bounded lock-free ring buffers (`rtrb` or `crossbeam`) and never allocate, block on network I/O, or wait for inference.
+- **Non-blocking rule:** Audio callbacks write only into bounded lock-free ring buffers (`ringbuf`) and never allocate, block on network I/O, or wait for inference.
 
 ### 4.3 Voice Activity Detection (Silero VAD)
 
-Every 20–32 ms audio frame (512 samples at 16 kHz) passes through **Silero VAD** (`silero-vad-rust` on ONNX Runtime, CPU execution).
+Audio passes from AEC3 into **Silero VAD** (`silero-vad-rust`) running inside a **single process-wide `ort::Environment`** shared across VAD, local STT, and the local gate classifier (avoiding duplicate ONNX Runtime thread pools and memory allocators).
 
+- **160 → 512 sample frame alignment:** AEC3 emits strict **10 ms (160-sample)** frames at 16 kHz, whereas Silero VAD expects strict **32 ms (512-sample)** chunks. Place a lightweight per-stream **accumulator buffer** between AEC3 output and Silero VAD input so every VAD forward pass receives exact 512-sample windows without distortion or drops.
+- **CPU execution provider pinned to 1 thread:** Pin Silero VAD strictly to the **CPU execution provider** (`ort` configured with **1 intra-op thread**). At ~2 MB, PCIe transfer overhead to DirectML is slower than running 512 floats directly on CPU.
 - **Per-stream state:** Maintain two separate Silero VAD instances (one for `user`, one for `remote`) because recurrent state cannot be shared across streams.
 - **Endpointing:** Emit `speech_start`, `speech_chunk`, and `utterance_finalised` events based on configurable speech/silence thresholds (default: speech threshold `0.5`, trailing silence `400–600 ms`).
+- **Pre-speech onset buffer (200–300 ms):** Maintain a rolling **200–300 ms pre-speech ring buffer** per stream ahead of the VAD trigger. When `speech_start` fires, prepend those 200–300 ms to the utterance audio so opening syllables are never clipped (critical for Parakeet TDT accuracy).
 - **State-drift mitigation:** Long-running Silero VAD sessions on noisy microphones can drift into a "deaf" state after ~2.5 minutes. Implement a Pipecat-style periodic reset: call `reset_states()` at most once every 2 seconds, only when at least 1 second has passed since the last voiced frame and the last 5 frames (160 ms) all scored below `0.1`.
 
 ### 4.4 Real-Time Speech-to-Text (Local-First + Cloud Fallback)
 
-Define an internal `AsrEngine` trait so local and remote engines can be swapped or compared cleanly without touching downstream code.
+Define an internal `AsrEngine` trait so local and remote engines can be swapped or compared cleanly without touching downstream code. All local ONNX models share the single `ort::Environment`.
 
-| Mode | Engine | Runtime / Transport | Role in Strat |
+| Mode | Engine | Runtime / Execution Provider | Role in Strat |
 | --- | --- | --- | --- |
-| **Primary Local (Live)** | **Moonshine Small Streaming** (123M, MIT) | Rust `ort` (`transcribe-rs` / `dictata-engine`) on CPU or DirectML | Low-latency streaming transcription. Caches incremental encoder state while the speaker talks, delivering final text quickly after speech ends without Whisper's 30-second zero-padding penalty. |
-| **Optional Local (High Accuracy)** | **NVIDIA Parakeet TDT 0.6B** (ONNX) | Rust `ort` with DirectML EP | Higher-accuracy punctuated local transcription on machines with free VRAM/GPU headroom. |
+| **Primary Local (Live)** | **Moonshine Small Streaming** (123M, MIT) | Rust `ort` (`transcribe-rs` / `dictata-engine`) on **CPU** | Low-latency streaming transcription. Runs faster-than-real-time on CPU, caches incremental encoder state while the speaker talks, and avoids DirectML GPU contention with Parakeet TDT. |
+| **Optional Local (High Accuracy Final Pass)** | **NVIDIA Parakeet TDT 0.6B** (ONNX) | Rust `ort` on **DirectML (exclusive)** | Higher-accuracy punctuated final transcription triggered on VAD end-of-speech (fed with the 200–300 ms pre-speech padded utterance). Reserving DirectML strictly for Parakeet avoids GPU command-queue contention and VRAM spikes on iGPUs / 6 GB GPUs. |
 | **Cloud Fallback (Fastest)** | **Deepgram Nova-3** | WebSocket (`tokio-tungstenite`) | ~86–103 ms median final latency (~137–155 ms p95). Used when user enables Cloud STT, on weak CPUs, or under heavy background noise / accents. |
 | **Cloud Fallback (Highest Accuracy)** | **AssemblyAI Universal-3.6 Pro** | WebSocket (`tokio-tungstenite`) | ~91–111 ms median final latency with lowest WER (~2.2–2.7%). Configurable alternative behind the same trait. |
 
@@ -191,8 +198,10 @@ Filters out events that need no ML:
 
 #### Level 2 – Local Decision Model (ONNX Classifier + Optional Small LLM)
 
-1. **Primary router (Encoder Classifier):** A compact MiniLM / DistilBERT-class encoder fine-tuned on Strat event labels, exported to ONNX and executed via `ort` on CPU (<50 ms, ~25–50 MB RAM). Classifies each turn into event type and route with calibrated confidence.
-2. **Escalation router (Optional Small Generative Model):** Only invoked when the encoder classifier abstains (low confidence / ambiguous context-dependent turn). Runs `Qwen3-0.6B` (Q4 GGUF) via an optional `llama.cpp` sidecar with grammar-constrained JSON output. Unloaded automatically after idle timeout to preserve VRAM/RAM.
+1. **Primary router (Encoder Classifier):** A compact MiniLM / DistilBERT-class encoder fine-tuned on Strat event labels, exported to ONNX and executed via the shared `ort::Environment` on CPU (<50 ms, ~25–50 MB RAM). Classifies each turn into event type and route with calibrated confidence.
+2. **Escalation router (Optional Small Generative Model):** Only invoked when the encoder classifier abstains (low confidence / ambiguous context-dependent turn). Runs `Qwen3-0.6B` (Q4 GGUF) via a managed `llama-server` Tauri sidecar over localhost HTTP / named pipe.
+   - **Resident lifecycle (no cold-start spikes):** When enabled for a session, start `llama-server` at session start and keep `Qwen3-0.6B` resident in RAM (`--mlock` optional when RAM headroom allows) until the session ends. Cold-starting on an abstain adds 500 ms–1.5 s right on an ambiguous live turn. In low-RAM mode, disable the sidecar completely and route MiniLM abstentions straight to `claude_fast`.
+   - **Strict GBNF grammar:** Every `Qwen3-0.6B` request enforces a **GBNF grammar** in `llama.cpp` matching the exact Local Gate JSON schema so a 0.6B model cannot drift into malformed JSON or prose.
 
 **Local Gate Output Contract:**
 
@@ -313,16 +322,19 @@ Responses must be engineered for reading while speaking, not reading like a chat
 
 ### 5.1 Memory and VRAM Budget (Reference Machine: 16 GB RAM / 6 GB VRAM)
 
+All local ONNX sessions share a single `ort::Environment` to prevent duplicate allocators and thread pools.
+
 | Component | Resident RAM | VRAM (DirectML) | Lifecycle Policy |
 | --- | --- | --- | --- |
 | Tauri 2 + WebView2 HUD (1 window) | ~140–210 MB | Shared | Always resident while running |
-| Rust Core (cpal + AEC3 + SQLite + HTTP) | ~35–50 MB | 0 MB | Always resident |
-| Silero VAD (2 ONNX instances) | ~15 MB | 0 MB (CPU) | Resident during active session |
-| Moonshine Small Streaming ONNX | ~180–250 MB | ~150 MB (or CPU) | Loaded at session start; unloaded on session stop |
-| MiniLM Local Gate Classifier ONNX | ~40–60 MB | 0 MB (CPU) | Loaded at session start; unloaded on session stop |
-| Parakeet TDT 0.6B (optional) | ~350 MB | ~300 MB | Opt-in only; replaces Moonshine if enabled |
-| Qwen3-0.6B Q4 (`llama.cpp`, optional) | ~450 MB | ~400 MB | Lazy-loaded on repeated abstentions; unloaded after 120 s idle |
-| **Total Active Session (Default MVP)** | **~450–580 MB** | **~150 MB** | Comfortably fits 16 GB RAM + 6 GB VRAM alongside Chrome/Meet |
+| Rust Core (`cpal` + `ringbuf` + `rubato` + AEC3 + SQLite + HTTP) | ~35–50 MB | 0 MB | Always resident |
+| Silero VAD (2 ONNX instances, CPU 1T) | ~15 MB | 0 MB (CPU) | Resident during active session |
+| Moonshine Small Streaming ONNX (CPU) | ~180–250 MB | 0 MB (CPU) | Loaded at session start; unloaded on session stop |
+| MiniLM Local Gate Classifier ONNX (CPU) | ~40–60 MB | 0 MB (CPU) | Loaded at session start; unloaded on session stop |
+| Parakeet TDT 0.6B (optional final pass) | ~350 MB | ~300 MB (DirectML) | Opt-in only; exclusive DirectML consumer on VAD end-of-speech |
+| Qwen3-0.6B Q4 (`llama-server` sidecar, optional) | ~450 MB | 0 MB (CPU RAM, optional `--mlock`) | Resident for active session when enabled to avoid 500 ms–1.5 s cold starts; disabled in low-RAM mode |
+| **Total Active Session (Default MVP)** | **~410–570 MB** | **0 MB** | Leaves GPU untouched; comfortably fits 16 GB RAM alongside Chrome/Meet |
+| **Total Active Session (Full Local: Parakeet + Qwen3)** | **~1.2–1.4 GB** | **~300 MB** | Fits 16 GB RAM + 6 GB VRAM with zero DirectML contention |
 
 ### 5.2 Storage Layout (Preserving Constrained `C:` Drive)
 
@@ -347,7 +359,7 @@ D:\Strat\
 
 | Stage | Target (p50) | Target (p95) | Notes |
 | --- | --- | --- | --- |
-| Audio capture + resample + AEC3 | 20 ms | 35 ms | Fixed 20 ms framing |
+| Audio capture + `rubato` resample + AEC3 + 160→512 accum | 32 ms | 45 ms | 10 ms AEC3 framing accumulated to 32 ms (512-sample) Silero VAD chunks |
 | Silero VAD endpointing | 400 ms | 600 ms | Tunable silence window (trade-off vs premature cuts) |
 | Local STT finalisation (Moonshine Streaming) | 70 ms | 200 ms | Incremental encoding runs during speech |
 | Level 1 + Level 2 Local Gate (ONNX CPU) | 30 ms | 75 ms | Skips LLM on ~70–85% of turns |
@@ -364,6 +376,8 @@ D:\Strat\
 | Failure Mode | Detection | Automatic Mitigation |
 | --- | --- | --- |
 | **Nahimic / driver blocks WASAPI loopback** | Zero energy frames or `cpal` stream open error on default render device | Surface explicit audio-source picker in HUD; log active render endpoint; support selecting physical Realtek endpoint directly; document Nahimic bypass. |
+| **WASAPI loopback stops callbacks during silence** | Loopback `ringbuf` empty while mic frames arrive | Mic callback acts as master clock; feed 160 zero-filled samples into AEC3 far-end render stream so mic capture never stalls. |
+| **Mic vs loopback hardware clock drift** | Loopback `ringbuf` fill level drifts above/below target watermark | Adaptive `rubato` resampling ratio nudged smoothly from buffer fill level to keep AEC3 reference phase-locked. |
 | **`webrtc-apm.dll` missing or fails to load** | Dynamic library load check at startup | Degrade gracefully to capture without AEC3, log `WARN`, enable software speaker-dominance gate to reduce mic echo re-transcription. |
 | **Silero VAD drifts deaf on long calls** | Stateful degradation after ~2.5 min steady noise | Periodic Pipecat-style `reset_states()` during confirmed silence windows. |
 | **Local STT falls behind real time (RTF > 0.8)** | Rolling queue depth & processing-time monitor | Drop stale interim frames, warn user in HUD, offer 1-click switch to Cloud STT (Deepgram Nova-3). |
@@ -427,11 +441,11 @@ Benchmark independently:
 | ID | Decision | Rationale | Status |
 | --- | --- | --- | --- |
 | **ADR-001** | **Tauri 2 (Rust + WebView2)** instead of Electron | ~85× smaller installer (~4 MB vs ~350 MB), native Rust audio/ONNX threads without Node GC, first-class `contentProtected` (`WDA_EXCLUDEFROMCAPTURE`). | Accepted |
-| **ADR-002** | **Windows-first native capture via cpal 0.16 WASAPI loopback + WebRTC AEC3** | Zero virtual audio drivers for users; clean dual-stream attribution (`user` vs `remote`); AEC3 prevents speaker bleed from corrupting STT. | Accepted |
-| **ADR-003** | **Silero VAD (ONNX) per stream with Pipecat-style periodic state reset** | Eliminates silence processing and prevents long-call VAD drift into deaf mode. | Accepted |
-| **ADR-004** | **Local-first streaming STT (Moonshine Small Streaming ONNX) with Deepgram/AssemblyAI cloud fallback behind `AsrEngine` trait** | Sub-100ms streaming latency on local hardware without Whisper's 30 s window penalty; clean cloud escape hatch for noisy rooms or low-spec machines. | Accepted |
-| **ADR-005** | **DirectML as default Windows GPU Execution Provider for ONNX** | Hardware-agnostic across NVIDIA, AMD, and Intel GPUs without bundling multi-gigabyte CUDA toolkits. | Accepted |
-| **ADR-006** | **Three-level Local Gate (Deterministic Rules → ONNX Encoder Classifier → Optional Qwen3-0.6B on abstention)** | Maximises filtering efficiency at negligible compute cost while supporting conservative abstention so high-value moments are not silently dropped. | Accepted |
+| **ADR-002** | **Windows-first native capture via `cpal 0.16` WASAPI loopback + `ringbuf` + `rubato` drift compensation + WebRTC AEC3 (mic master clock)** | Zero virtual drivers; adaptive resampling prevents AEC3 echo breakdown from hardware clock drift; zero-filling empty loopback frames prevents WASAPI silence stalls. | Accepted |
+| **ADR-003** | **Silero VAD (ONNX, CPU 1T) per stream with 160→512 accumulator, 200–300 ms pre-speech buffer, and periodic state reset** | Aligns 10 ms AEC3 output to 32 ms VAD frames, avoids GPU PCIe overhead on 2 MB model, preserves speech onset syllables, and prevents long-call VAD deaf drift. | Accepted |
+| **ADR-004** | **Local-first streaming STT (Moonshine Small Streaming on CPU, optional Parakeet TDT on DirectML) with Deepgram/AssemblyAI cloud fallback behind `AsrEngine` trait** | Sub-100ms local latency without Whisper's 30 s window; CPU/DirectML split prevents GPU command-queue contention and VRAM spikes on iGPUs / 6 GB GPUs. | Accepted |
+| **ADR-005** | **Single shared `ort::Environment`; CPU EP for lightweight models (VAD, Moonshine, MiniLM) and DirectML reserved for heavy pass (Parakeet)** | Eliminates duplicate ONNX thread pools/allocators and keeps DirectML uncontended across NVIDIA, AMD, and Intel GPUs without CUDA packaging bloat. | Accepted |
+| **ADR-006** | **Three-level Local Gate (Deterministic Rules → ONNX Encoder Classifier → Optional resident `llama-server` Qwen3-0.6B with GBNF grammar on abstention)** | Maximises filtering efficiency; keeping the optional 0.6B sidecar resident (optional `--mlock`) avoids 500 ms–1.5 s cold starts; GBNF guarantees valid routing JSON. | Accepted |
 | **ADR-007** | **Minimalist Local Folder Snapshot + Provider Prompt Caching for MVP KB** | Eliminates vector DB, local embeddings, and chunking complexity for MVP. Deterministic, inspectable, and leverages 90–95% prompt cache read discounts. | Accepted |
 | **ADR-008** | **Defer local vector RAG (`sqlite-vec` + FTS5 / `LanceDB`) to Phase 2** | Only introduce retrieval infrastructure when real user folders consistently exceed the 50k-token snapshot cap. | Accepted |
 | **ADR-009** | **Claude API as primary remote reasoning provider behind a `ReasoningProvider` trait** | Strongest live reasoning + native 5m/1h prompt caching; trait prevents permanent vendor lock-in and keeps model IDs/pricing configurable. | Accepted |
@@ -451,18 +465,19 @@ Introduce each subsystem independently against measurable baselines. Do not buil
   1. Install Rust toolchain (`rustup`, MSVC Build Tools) with Cargo target/cache configured on `D:`.
   2. Scaffold Tauri 2 app with `contentProtected: true`, transparent HUD, `noRedirectionBitmap`, `WS_EX_NOACTIVATE`, and dynamic click-through toggle.
   3. Verify HUD invisibility in live Google Meet, Zoom, and OBS captures.
-  4. Integrate `cpal 0.16` WASAPI loopback + mic dual-stream capture + `webrtc-apm.dll` AEC3.
-  5. Test capture on Realtek SST with Nahimic enabled and disabled; verify clean 16 kHz mono `f32` WAV dumps for both `user` and `remote`.
-- **Exit criteria:** HUD invisible in Meet screen share; dual-stream audio captures cleanly with < 35 ms frame jitter and minimal speaker bleed.
+  4. Integrate `cpal 0.16` WASAPI loopback + mic dual-stream capture using `ringbuf`, adaptive `rubato` clock-drift compensation, mic-as-master-clock zero-fill during loopback silence, and 10 ms (160-sample) `webrtc-apm.dll` AEC3 processing.
+  5. Test capture on Realtek SST with Nahimic enabled and disabled; verify clean 16 kHz mono `f32` WAV dumps for both `user` and `remote` across both silence and heavy speaker playback.
+- **Exit criteria:** HUD invisible in Meet screen share; dual-stream audio never stalls during loopback silence; echo cancellation stays phase-locked over 15+ minute continuous run.
 
 ### Phase 2 – VAD & Real-Time Streaming STT Pipeline (Week 2)
 - **Objective:** Achieve reliable, low-latency finalised utterances locally and via cloud fallback.
 - **Work items:**
-  1. Wire `silero-vad-rust` (two instances) with periodic state-reset logic.
-  2. Implement `AsrEngine` trait with Moonshine Small Streaming ONNX (primary) and Deepgram Nova-3 WebSocket (fallback).
-  3. Record 5–10 representative dual-stream audio fixtures for deterministic offline replay.
-  4. Benchmark latency (p50/p95), WER, CPU %, and RAM on the reference machine.
-- **Exit criteria:** Local STT finalises speech in < 250 ms p95 with RTF < 0.5; cloud fallback switches cleanly with zero audio drop.
+  1. Initialise a single shared `ort::Environment` for all ONNX models.
+  2. Wire `silero-vad-rust` (two instances, CPU EP with 1 intra-op thread) behind a 160→512 sample accumulator buffer, 200–300 ms pre-speech onset ring buffer, and Pipecat-style periodic state-reset logic.
+  3. Implement `AsrEngine` trait with Moonshine Small Streaming ONNX on CPU (primary), optional Parakeet TDT 0.6B exclusively on DirectML, and Deepgram Nova-3 WebSocket (fallback).
+  4. Record 5–10 representative dual-stream audio fixtures for deterministic offline replay.
+  5. Benchmark latency (p50/p95), onset syllable accuracy, WER, CPU %, RAM, and VRAM on the reference machine.
+- **Exit criteria:** Local STT finalises speech in < 250 ms p95 with RTF < 0.5, zero clipped opening syllables, and clean cloud fallback with zero audio drop.
 
 ### Phase 3 – Folder Snapshot Manager & Cached Claude Streaming HUD (Week 3)
 - **Objective:** End-to-end working Strat MVP (audio → transcript → folder-grounded Claude card streamed into stealth HUD).
@@ -480,7 +495,7 @@ Introduce each subsystem independently against measurable baselines. Do not buil
   1. Label 200+ turns from Phase 2 fixtures across Strat event types (`ignore`, `objection`, `question`, `commitment`, `fact`, `risk`, `info_gap`).
   2. Fine-tune and export compact ONNX encoder classifier (MiniLM/DistilBERT); integrate as Level 2 Gate with calibrated confidence thresholds and abstention routing.
   3. Implement rolling hierarchical context + budget-triggered compaction with transcript turn provenance.
-  4. Benchmark rules-only vs ONNX encoder vs optional `Qwen3-0.6B` (`llama.cpp` sidecar) on false-negative rate, latency, and cost per useful insight.
+  4. Benchmark rules-only vs ONNX encoder (shared `ort::Environment`) vs optional resident `llama-server` sidecar (`Qwen3-0.6B` Q4 with GBNF grammar and optional `--mlock`) on false-negative rate, latency, and cost per useful insight.
 - **Exit criteria:** ≥ 65% reduction in unnecessary Claude calls compared to Phase 3 baseline with < 5% false-negative rate on high-value objections/questions.
 
 ### Phase 5 – Hardening, Packaging & Phase 2 Readiness (Week 5)
