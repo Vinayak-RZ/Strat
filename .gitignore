@@ -1,0 +1,17 @@
+target/
+node_modules/
+dist/
+.env
+.env.*
+*.onnx
+*.gguf
+*.bin
+*.sqlite
+*.sqlite-journal
+*.wav
+logs/
+.netlify/
+src-tauri/resources/*.dll
+.DS_Store
+*.log
+D:/Strat/target/
