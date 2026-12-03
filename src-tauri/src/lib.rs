@@ -1,0 +1,471 @@
+mod audio;
+mod claude;
+mod session;
+
+use std::sync::{Arc, Mutex};
+
+use strat_core::gate::RulesGate;
+use strat_core::knowledge::{build_snapshot, SourceFile};
+use strat_core::reasoning::{build_layers, parse_card, route_profile, Inflight};
+use strat_core::telemetry::SessionReport;
+use strat_core::types::{Speaker, Utterance};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tokio_util::sync::CancellationToken;
+
+struct AppState {
+    gate: RulesGate,
+    session_id: String,
+    report: SessionReport,
+    folder: Option<String>,
+    long_sparse: bool,
+    cloud_stt: bool,
+    parakeet: bool,
+    click_through: bool,
+    visible: bool,
+    cancel: Option<CancellationToken>,
+    capture: Option<audio::RunningCapture>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HudEvent {
+    headline: String,
+    answer: String,
+    talking_point: String,
+    source_ref: String,
+    confidence: String,
+    empty: bool,
+    offline: bool,
+    cloud_stt: bool,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    session::ensure_layout();
+    tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .json()
+        .with_writer(std::io::sink)
+        .init();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(Arc::new(Mutex::new(AppState {
+            gate: RulesGate::default(),
+            session_id: format!("s{}", now_ms()),
+            report: SessionReport::default(),
+            folder: None,
+            long_sparse: false,
+            cloud_stt: false,
+            parakeet: false,
+            click_through: true,
+            visible: true,
+            cancel: None,
+            capture: None,
+        })))
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("hud") {
+                harden(&window);
+                register_hotkeys(app.handle(), &window);
+            }
+            if let Ok(conn) = session::open_db() {
+                let slot = shared(app.handle());
+                let id = slot.lock().expect("state").session_id.clone();
+                let _ = session::insert_session(&conn, &id, now_ms() as i64);
+            }
+            session::append_log(&format!(
+                "{{\"event\":\"start\",\"session\":\"boot\",\"models\":{}}}",
+                session::model_status()
+            ));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            inject_turn,
+            set_folder,
+            set_secret,
+            device_status,
+            toggle_cloud_stt,
+            toggle_parakeet,
+            set_long_sparse,
+            purge_data,
+            session_report,
+            start_audio,
+            stop_audio
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Strat");
+}
+
+fn shared(app: &AppHandle) -> Arc<Mutex<AppState>> {
+    Arc::clone(&*app.state::<Arc<Mutex<AppState>>>())
+}
+
+fn harden(window: &WebviewWindow) {
+    let _ = window.set_ignore_cursor_events(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+            GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+        };
+        if let Ok(hwnd) = window.hwnd() {
+            let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    style | WS_EX_NOACTIVATE as isize | WS_EX_NOREDIRECTIONBITMAP as isize,
+                );
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+fn register_hotkeys(app: &AppHandle, window: &WebviewWindow) {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+    let shortcuts = [
+        (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyH, "hide"),
+        (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyL, "lock"),
+        (Modifiers::CONTROL | Modifiers::SHIFT, Code::Space, "force"),
+        (Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyX, "clear"),
+    ];
+    for (mods, code, action) in shortcuts {
+        let shortcut = Shortcut::new(Some(mods), code);
+        let app_handle = app.clone();
+        let label = action.to_string();
+        let _ = app.global_shortcut().on_shortcut(shortcut, move |_app, _sc, event| {
+            if event.state == ShortcutState::Pressed {
+                on_hotkey(&app_handle, &label);
+            }
+        });
+        let _ = window;
+    }
+}
+
+fn on_hotkey(app: &AppHandle, action: &str) {
+    let Some(window) = app.get_webview_window("hud") else { return };
+    let slot = shared(app);
+    let mut state = slot.lock().expect("state");
+    match action {
+        "hide" => {
+            state.visible = !state.visible;
+            if state.visible {
+                let _ = window.show();
+            } else {
+                let _ = window.hide();
+            }
+        }
+        "lock" => {
+            state.click_through = !state.click_through;
+            let _ = window.set_ignore_cursor_events(state.click_through);
+        }
+        "clear" => {
+            if let Some(cancel) = state.cancel.take() {
+                cancel.cancel();
+                state.report.cancelled_stale_requests += 1;
+            }
+            let _ = app.emit("hud", empty_event(state.cloud_stt));
+        }
+        "force" => {
+            drop(state);
+            let _ = inject_turn(app.clone(), "force the last point".into(), "remote".into(), true);
+        }
+        _ => {}
+    }
+}
+
+fn empty_event(cloud_stt: bool) -> HudEvent {
+    HudEvent {
+        headline: String::new(),
+        answer: String::new(),
+        talking_point: String::new(),
+        source_ref: String::new(),
+        confidence: String::new(),
+        empty: true,
+        offline: false,
+        cloud_stt,
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn read_folder(path: &str) -> Vec<SourceFile> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(path) else { return files };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        files.push(SourceFile {
+            relative_path: name,
+            bytes: meta.len(),
+            mtime_ms: meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0),
+            text,
+        });
+    }
+    files
+}
+
+#[tauri::command]
+fn set_folder(app: AppHandle, path: String) -> Result<String, String> {
+    let files = read_folder(&path);
+    let snap = build_snapshot(&files, &["md", "txt", "pdf", "docx"]);
+    let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+    state.folder = Some(path);
+    session::append_log(&format!(
+        "{{\"event\":\"snapshot\",\"tokens\":{},\"skipped\":{}}}",
+        snap.token_estimate,
+        snap.skipped.len()
+    ));
+    Ok(format!(
+        "tokens={} warn={} truncated={}",
+        snap.token_estimate,
+        snap.warn,
+        snap.truncated.len()
+    ))
+}
+
+#[tauri::command]
+fn set_secret(account: String, value: String) -> Result<(), String> {
+    session::store_secret(&account, &value)
+}
+
+#[tauri::command]
+fn device_status() -> serde_json::Value {
+    let (mic, render) = audio::default_names();
+    serde_json::json!({
+        "mic": mic,
+        "render": render,
+        "inputs": audio::input_devices(),
+        "outputs": audio::output_devices(),
+        "models": session::model_status(),
+        "aec": audio::aec_dll_present(&session::data_root().join("resources")),
+    })
+}
+
+#[tauri::command]
+fn toggle_cloud_stt(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+    state.cloud_stt = enabled;
+    session::append_log(&format!("{{\"event\":\"cloud_stt\",\"enabled\":{enabled}}}"));
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn toggle_parakeet(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+    state.parakeet = enabled;
+    session::append_log(&format!(
+        "{{\"event\":\"parakeet\",\"enabled\":{enabled},\"directml\":true}}"
+    ));
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn set_long_sparse(app: AppHandle, enabled: bool) -> Result<&'static str, String> {
+    let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+    state.long_sparse = enabled;
+    Ok(if enabled { "1h" } else { "5m" })
+}
+
+#[tauri::command]
+fn purge_data() -> Result<(), String> {
+    let conn = session::open_db()?;
+    session::purge(&conn)
+}
+
+#[tauri::command]
+fn session_report(app: AppHandle) -> Result<SessionReport, String> {
+    let slot = shared(&app);
+    let state = slot.lock().map_err(|e| e.to_string())?;
+    Ok(state.report.clone())
+}
+
+#[tauri::command]
+fn start_audio(app: AppHandle) -> Result<String, String> {
+    let dump = session::data_root().join("fixtures").join("p0b");
+    let capture = audio::start_capture(Some(&dump))?;
+    let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+    state.capture = Some(capture);
+    let (mic, render) = audio::default_names();
+    session::append_log(&format!(
+        "{{\"event\":\"audio_start\",\"mic\":\"{mic}\",\"render\":\"{render}\"}}"
+    ));
+    Ok(format!("{mic} | {render}"))
+}
+
+#[tauri::command]
+fn stop_audio(app: AppHandle) -> Result<(), String> {
+    let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+    state.capture = None;
+    Ok(())
+}
+
+#[tauri::command]
+fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Result<String, String> {
+    let speaker = if speaker == "user" { Speaker::User } else { Speaker::Remote };
+    let at = now_ms();
+    let turn_id = format!("t{at}");
+    let utterance = Utterance {
+        turn_id: turn_id.clone(),
+        speaker,
+        text,
+        is_partial: false,
+        at_ms: at,
+        force,
+    };
+    let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+    let mut decisions = state.gate.push(utterance, at);
+    decisions.extend(state.gate.flush(at + 2_000));
+    let Some(decision) = decisions.into_iter().next() else {
+        let _ = app.emit("hud", empty_event(state.cloud_stt));
+        return Ok("empty".into());
+    };
+    let route = format!("{:?}", decision.route);
+    session::append_log(&format!(
+        "{{\"event\":\"gate\",\"turn_id\":\"{turn_id}\",\"route\":\"{route}\",\"event_type\":\"{}\"}}",
+        decision.event_type
+    ));
+    if let Ok(conn) = session::open_db() {
+        let _ = session::insert_turn(
+            &conn,
+            &turn_id,
+            &state.session_id,
+            match speaker {
+                Speaker::User => "user",
+                Speaker::Remote => "remote",
+            },
+            &decision.merged_text,
+            &route,
+        );
+    }
+    if route_profile(decision.route) == "none" {
+        let _ = app.emit("hud", empty_event(state.cloud_stt));
+        return Ok(decision.event_type);
+    }
+    if let Some(cancel) = state.cancel.take() {
+        if strat_core::reasoning::should_cancel(
+            &Inflight {
+                turn_id: "previous".into(),
+                priority: "medium".into(),
+            },
+            &decision.priority,
+            &turn_id,
+        ) {
+            cancel.cancel();
+            state.report.cancelled_stale_requests += 1;
+        }
+    }
+    let folder = state.folder.clone();
+    let long_sparse = state.long_sparse;
+    let cloud = state.cloud_stt;
+    let session_id = state.session_id.clone();
+    drop(state);
+
+    let files = folder.as_deref().map(read_folder).unwrap_or_default();
+    let snap = build_snapshot(&files, &["md", "txt"]);
+    let layers = build_layers(
+        &snap.body,
+        snap.token_estimate,
+        &[],
+        &decision.merged_text,
+        match speaker {
+            Speaker::User => "user",
+            Speaker::Remote => "remote",
+        },
+        &decision.event_type,
+        &turn_id,
+        &at.to_string(),
+        long_sparse,
+    );
+    let key = session::load_secret("anthropic").ok();
+    let app2 = app.clone();
+    let cancel = CancellationToken::new();
+    {
+        let slot = shared(&app);
+    let mut state = slot.lock().map_err(|e| e.to_string())?;
+        state.cancel = Some(cancel.clone());
+        state.report.claude_calls += 1;
+    }
+    tauri::async_runtime::spawn(async move {
+        let result = if let Some(key) = key {
+            claude::stream_card(&key, &layers, cancel).await
+        } else {
+            Err("offline".into())
+        };
+        let event = match result.and_then(|raw| parse_card(&extract_json(&raw)).map_err(|e| e)) {
+            Ok(card) => HudEvent {
+                headline: card.headline,
+                answer: card.answer,
+                talking_point: card.talking_point,
+                source_ref: card.source_ref,
+                confidence: card.confidence,
+                empty: false,
+                offline: false,
+                cloud_stt: cloud,
+            },
+            Err(_) => HudEvent {
+                headline: if decision.route == strat_core::types::GateRoute::UpdateSessionState {
+                    "Noted locally".into()
+                } else {
+                    String::new()
+                },
+                answer: String::new(),
+                talking_point: String::new(),
+                source_ref: String::new(),
+                confidence: String::new(),
+                empty: decision.route != strat_core::types::GateRoute::UpdateSessionState,
+                offline: key_missing_or_failed(),
+                cloud_stt: cloud,
+            },
+        };
+        let _ = app2.emit("hud", &event);
+        if !event.empty {
+            let slot = shared(&app2);
+            let mut state = slot.lock().expect("state");
+            state.report.useful_insights += 1;
+            if let Ok(conn) = session::open_db() {
+                let _ = session::save_report(&conn, &session_id, &state.report);
+            }
+        }
+    });
+    Ok(decision.event_type)
+}
+
+fn key_missing_or_failed() -> bool {
+    session::load_secret("anthropic").is_err()
+}
+
+fn extract_json(raw: &str) -> String {
+    if let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}')) {
+        raw[start..=end].to_string()
+    } else {
+        raw.to_string()
+    }
+}

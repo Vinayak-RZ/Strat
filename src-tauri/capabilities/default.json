@@ -1,0 +1,12 @@
+{
+  "identifier": "default",
+  "description": "HUD window permissions",
+  "windows": ["hud"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-start-dragging",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister"
+  ]
+}

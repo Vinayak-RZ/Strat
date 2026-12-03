@@ -1,0 +1,125 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection};
+use strat_core::telemetry::SessionReport;
+
+pub fn data_root() -> PathBuf {
+    std::env::var("STRAT_DATA_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"D:\Strat"))
+}
+
+pub fn open_db() -> Result<Connection, String> {
+    let dir = data_root().join("data");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let conn = Connection::open(dir.join("strat.sqlite")).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            started_ms INTEGER NOT NULL,
+            deleted INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS turns (
+            turn_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            speaker TEXT NOT NULL,
+            body TEXT NOT NULL,
+            route TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reports (
+            session_id TEXT PRIMARY KEY,
+            json TEXT NOT NULL
+        );",
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
+pub fn insert_session(conn: &Connection, id: &str, started_ms: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO sessions (id, started_ms) VALUES (?1, ?2)",
+        params![id, started_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn insert_turn(
+    conn: &Connection,
+    turn_id: &str,
+    session_id: &str,
+    speaker: &str,
+    body: &str,
+    route: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR REPLACE INTO turns (turn_id, session_id, speaker, body, route) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![turn_id, session_id, speaker, body, route],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_report(conn: &Connection, session_id: &str, report: &SessionReport) -> Result<(), String> {
+    let json = serde_json::to_string(report).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT OR REPLACE INTO reports (session_id, json) VALUES (?1, ?2)",
+        params![session_id, json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn purge(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("DELETE FROM turns; DELETE FROM reports; DELETE FROM sessions;")
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn store_secret(account: &str, value: &str) -> Result<(), String> {
+    let entry = keyring::Entry::new("strat", account).map_err(|e| e.to_string())?;
+    entry.set_password(value).map_err(|e| e.to_string())
+}
+
+pub fn load_secret(account: &str) -> Result<String, String> {
+    let entry = keyring::Entry::new("strat", account).map_err(|e| e.to_string())?;
+    entry.get_password().map_err(|e| e.to_string())
+}
+
+pub fn log_path() -> PathBuf {
+    let dir = data_root().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("strat.jsonl")
+}
+
+pub fn append_log(line: &str) {
+    use std::io::Write;
+    let redacted = strat_core::redact::redact_log_line(line);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path())
+    {
+        let _ = writeln!(file, "{redacted}");
+    }
+}
+
+pub fn ensure_layout() {
+    for sub in ["models/vad", "models/stt", "models/gate", "cache/docs", "data", "logs", "fixtures/p0b"] {
+        let _ = std::fs::create_dir_all(data_root().join(sub));
+    }
+}
+
+pub fn model_file(kind: &str, name: &str) -> PathBuf {
+    data_root().join("models").join(kind).join(name)
+}
+
+pub fn model_status() -> serde_json::Value {
+    serde_json::json!({
+        "silero": model_file("vad", "silero_vad.onnx").exists(),
+        "moonshine": model_file("stt", "moonshine-small").exists(),
+        "parakeet": model_file("stt", "parakeet-tdt-0.6b").exists(),
+        "minilm": model_file("gate", "strat-gate-minilm.onnx").exists(),
+        "aec_dll": Path::new("resources").join("webrtc-apm.dll").exists(),
+    })
+}
