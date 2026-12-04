@@ -18,6 +18,21 @@ html, body, #root {
   border: 1px solid #e3e7ec;
   box-shadow: 0 16px 40px rgba(22, 28, 36, 0.16);
   overflow: hidden;
+  transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.shell:hover {
+  background: rgba(244, 246, 248, 0.28);
+  border-color: rgba(227, 231, 236, 0.4);
+  box-shadow: 0 12px 28px rgba(22, 28, 36, 0.08);
+}
+
+.shell:hover .row {
+  background: rgba(238, 241, 244, 0.34);
+}
+
+.shell:hover .answer {
+  background: rgba(231, 243, 234, 0.4);
 }
 
 .top {
