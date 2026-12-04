@@ -14,9 +14,39 @@ html, body, #root {
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
 }
 
-.hud.empty {
-  background: transparent;
-  box-shadow: none;
+.hud.idle {
+  min-height: 88px;
+}
+
+.intake {
+  display: flex;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.intake input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+}
+
+.intake button {
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #d7c4a3;
+  color: #1b140c;
+  font-weight: 650;
+}
+
+.note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #9aa3ad;
 }
 
 .drag {

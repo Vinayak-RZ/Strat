@@ -15,6 +15,7 @@ pub struct RunningCapture {
     _mic: Option<cpal::Stream>,
     _loopback: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
+    recent_mic: Arc<Mutex<Vec<f32>>>,
     pub mic_name: String,
     pub loopback_name: String,
     pub loopback_error: Option<String>,
@@ -92,10 +93,21 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = stop.clone();
+    let recent_mic = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let recent_worker = recent_mic.clone();
     let dump_user = dump_dir.map(|d| d.join("user.wav"));
     let dump_remote = dump_dir.map(|d| d.join("remote.wav"));
     let worker = thread::spawn(move || {
-        run_clock(mic_cons, loop_cons, mic_rate, loop_rate, stop_worker, dump_user, dump_remote);
+        run_clock(
+            mic_cons,
+            loop_cons,
+            mic_rate,
+            loop_rate,
+            stop_worker,
+            dump_user,
+            dump_remote,
+            recent_worker,
+        );
     });
 
     Ok(RunningCapture {
@@ -103,6 +115,7 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
         _mic: Some(mic_stream),
         _loopback: loop_stream,
         worker: Some(worker),
+        recent_mic,
         mic_name: mic_device.name().unwrap_or_else(|_| "mic".into()),
         loopback_name,
         loopback_error,
@@ -195,6 +208,7 @@ fn run_clock(
     stop: Arc<AtomicBool>,
     dump_user: Option<std::path::PathBuf>,
     dump_remote: Option<std::path::PathBuf>,
+    recent_mic: Arc<Mutex<Vec<f32>>>,
 ) {
     let mut clock = LoopbackClock::default();
     let mut user_pcm = Vec::new();
@@ -205,6 +219,7 @@ fn run_clock(
         drain(&mut mic, &mut mic_buf);
         drain(&mut remote, &mut loop_buf);
         let mic_16 = to_16k(&mic_buf, mic_rate);
+        remember_mic(&recent_mic, &mic_16);
         let loop_16 = to_16k(&loop_buf, loop_rate);
         mic_buf.clear();
         loop_buf.clear();
@@ -238,6 +253,32 @@ fn run_clock(
     }
     if let Some(path) = dump_remote {
         let _ = write_wav(&path, &remote_pcm);
+    }
+}
+
+const RECENT_MIC_CAP: usize = 16_000 * 12;
+
+fn remember_mic(recent: &Mutex<Vec<f32>>, samples: &[f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let Ok(mut buf) = recent.lock() else { return };
+    buf.extend_from_slice(samples);
+    if buf.len() > RECENT_MIC_CAP {
+        let extra = buf.len() - RECENT_MIC_CAP;
+        buf.drain(..extra);
+    }
+}
+
+impl RunningCapture {
+    /// Writes the last few seconds of microphone audio. Returns the sample count.
+    pub fn save_recent_mic(&self, path: &Path) -> Result<usize, String> {
+        let samples = self.recent_mic.lock().map_err(|err| err.to_string())?.clone();
+        if samples.len() < 16_000 {
+            return Err("mic has less than one second. Speak, then send again.".into());
+        }
+        write_wav(path, &samples).map_err(|err| err.to_string())?;
+        Ok(samples.len())
     }
 }
 

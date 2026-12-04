@@ -16,7 +16,7 @@
         "label": "hud",
         "title": "Strat",
         "width": 420,
-        "height": 240,
+        "height": 420,
         "x": 24,
         "y": 24,
         "transparent": true,

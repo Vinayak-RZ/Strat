@@ -60,7 +60,7 @@ pub fn run() {
             long_sparse: false,
             cloud_stt: false,
             parakeet: false,
-            click_through: true,
+            click_through: false,
             visible: true,
             cancel: None,
             capture: None,
@@ -93,7 +93,9 @@ pub fn run() {
             session_report,
             start_audio,
             stop_audio,
-            ort_probe
+            ort_probe,
+            submit_line,
+            transcribe_mic
         ])
         .run(tauri::generate_context!())
         .expect("error while running Strat");
@@ -104,13 +106,13 @@ fn shared(app: &AppHandle) -> Arc<Mutex<AppState>> {
 }
 
 fn harden(window: &WebviewWindow) {
-    let _ = window.set_ignore_cursor_events(true);
+    let _ = window.set_ignore_cursor_events(false);
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
             GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE,
-            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_NOREDIRECTIONBITMAP,
         };
         if let Ok(hwnd) = window.hwnd() {
             let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
@@ -120,7 +122,7 @@ fn harden(window: &WebviewWindow) {
                 SetWindowLongPtrW(
                     hwnd,
                     GWL_EXSTYLE,
-                    style | WS_EX_NOACTIVATE as isize | WS_EX_NOREDIRECTIONBITMAP as isize,
+                    style | WS_EX_NOREDIRECTIONBITMAP as isize,
                 );
                 SetWindowPos(
                     hwnd,
@@ -306,6 +308,59 @@ fn session_report(app: AppHandle) -> Result<SessionReport, String> {
     let slot = shared(&app);
     let state = slot.lock().map_err(|e| e.to_string())?;
     Ok(state.report.clone())
+}
+
+#[tauri::command]
+fn submit_line(app: AppHandle, text: String, speaker: String) -> Result<String, String> {
+    let speaker = if speaker == "user" { "user" } else { "remote" };
+    inject_turn(app, text, speaker.into(), false)
+}
+
+#[tauri::command]
+async fn transcribe_mic(app: AppHandle) -> Result<String, String> {
+    {
+        let slot = shared(&app);
+        let mut state = slot.lock().map_err(|err| err.to_string())?;
+        if state.capture.is_none() {
+            let dump = session::data_root().join("fixtures").join("p0b");
+            state.capture = Some(audio::start_capture(Some(&dump))?);
+            return Ok("Mic is on. Speak, then press Send mic.".into());
+        }
+    }
+    let wav = session::data_root().join("fixtures").join("p0b").join("recent-mic.wav");
+    {
+        let slot = shared(&app);
+        let state = slot.lock().map_err(|err| err.to_string())?;
+        let capture = state.capture.as_ref().ok_or("mic is not running")?;
+        capture.save_recent_mic(&wav)?;
+    }
+    let text = tauri::async_runtime::spawn_blocking(move || transcribe_wav(&wav))
+        .await
+        .map_err(|err| err.to_string())??;
+    if text.trim().is_empty() {
+        return Err("mic transcript was empty".into());
+    }
+    let sent = text.clone();
+    inject_turn(app, text, "remote".into(), false)?;
+    Ok(sent)
+}
+
+fn transcribe_wav(path: &std::path::Path) -> Result<String, String> {
+    let python = std::env::var("STRAT_PYTHON")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"D:\Strat\.venv-bench\Scripts\python.exe"));
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/transcribe_wav.py");
+    let output = std::process::Command::new(python)
+        .arg(&script)
+        .arg(path)
+        .current_dir(script.parent().unwrap_or(std::path::Path::new(".")))
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("transcribe failed: {err}"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[tauri::command]
