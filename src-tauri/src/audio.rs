@@ -329,23 +329,24 @@ fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let mut file = std::fs::File::create(path)?;
-    let data_bytes = (samples.len() * 4) as u32;
+    let data_bytes = (samples.len() * 2) as u32;
     let mut header = Vec::with_capacity(44);
     header.extend_from_slice(b"RIFF");
     header.extend_from_slice(&(36 + data_bytes).to_le_bytes());
     header.extend_from_slice(b"WAVEfmt ");
     header.extend_from_slice(&16u32.to_le_bytes());
-    header.extend_from_slice(&3u16.to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes());
     header.extend_from_slice(&1u16.to_le_bytes());
     header.extend_from_slice(&16_000u32.to_le_bytes());
-    header.extend_from_slice(&(16_000u32 * 4).to_le_bytes());
-    header.extend_from_slice(&4u16.to_le_bytes());
-    header.extend_from_slice(&32u16.to_le_bytes());
+    header.extend_from_slice(&(16_000u32 * 2).to_le_bytes());
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
     header.extend_from_slice(b"data");
     header.extend_from_slice(&data_bytes.to_le_bytes());
     file.write_all(&header)?;
     for sample in samples {
-        file.write_all(&sample.to_le_bytes())?;
+        let pcm = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        file.write_all(&pcm.to_le_bytes())?;
     }
     Ok(())
 }
