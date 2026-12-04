@@ -26,7 +26,8 @@ function isDismissal(status: string) {
   return (
     status === "Not worth sending." ||
     status === "Found a point. Not worth sending." ||
-    status === "The decision did not come back."
+    status === "The decision did not come back." ||
+    status === "The request did not come back."
   );
 }
 

@@ -27,7 +27,8 @@ pub async fn stream_card(
     };
     let body = json!({
         "model": model_id(),
-        "max_tokens": 300,
+        "max_tokens": 500,
+        "thinking": { "type": "disabled" },
         "stream": true,
         "system": [
             cache(&layers.layer_a, layers.cache_a),
