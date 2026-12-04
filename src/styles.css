@@ -1,0 +1,56 @@
+html, body, #root {
+  margin: 0;
+  background: transparent;
+  color: #f4f1ea;
+  font-family: "Segoe UI", sans-serif;
+}
+
+.hud {
+  min-height: 120px;
+  margin: 8px;
+  padding: 14px 16px 12px;
+  border-radius: 14px;
+  background: rgba(18, 22, 28, 0.88);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+}
+
+.hud.empty {
+  background: transparent;
+  box-shadow: none;
+}
+
+.drag {
+  height: 10px;
+  margin: -6px -6px 8px;
+}
+
+h1 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.talk {
+  margin-top: 8px;
+  color: #d7c4a3;
+}
+
+footer {
+  margin-top: 8px;
+  font-size: 11px;
+  color: #9aa3ad;
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}

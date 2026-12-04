@@ -1,0 +1,9 @@
+[
+  {"id": "sales-01", "speaker": "remote", "text": "Can you deploy this on-prem for the bank?", "label": "question"},
+  {"id": "sales-02", "speaker": "remote", "text": "yeah", "label": "ignore"},
+  {"id": "sales-03", "speaker": "remote", "text": "The security review is a risk for us.", "label": "objection"},
+  {"id": "tech-01", "speaker": "user", "text": "I was walking through the agenda.", "label": "ignore"},
+  {"id": "tech-02", "speaker": "user", "text": "I'll send the architecture brief after this.", "label": "commitment"},
+  {"id": "filler-01", "speaker": "remote", "text": "got it", "label": "ignore"},
+  {"id": "fix-01", "speaker": "remote", "text": "Actually the list price is 30.", "label": "fact"}
+]

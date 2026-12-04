@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["crates/strat-core", "src-tauri"]
+# Linux cloud agents and local unit runs default to the portable crate.
+# The Windows shell is built explicitly: cargo build -p strat
+default-members = ["crates/strat-core"]
