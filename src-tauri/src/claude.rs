@@ -4,7 +4,7 @@ use strat_core::reasoning::PromptLayers;
 use tokio_util::sync::CancellationToken;
 
 pub fn model_id() -> String {
-    std::env::var("STRAT_CLAUDE_MODEL").unwrap_or_else(|_| "claude-sonnet-4-5".into())
+    std::env::var("STRAT_CLAUDE_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into())
 }
 
 pub async fn stream_card(
