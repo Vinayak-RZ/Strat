@@ -18,15 +18,13 @@ html, body, #root {
   border-radius: 18px;
   background: #f4f6f8;
   border: 1px solid #e3e7ec;
-  box-shadow: 0 16px 40px rgba(22, 28, 36, 0.16);
   overflow: hidden;
-  transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+  transition: background 160ms ease, border-color 160ms ease;
 }
 
 .shell:hover {
   background: rgba(244, 246, 248, 0.28);
   border-color: rgba(227, 231, 236, 0.4);
-  box-shadow: 0 12px 28px rgba(22, 28, 36, 0.08);
 }
 
 .shell:hover .row {
