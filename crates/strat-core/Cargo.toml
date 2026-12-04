@@ -11,5 +11,9 @@ serde_json = "1"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+[[bin]]
+name = "until-claude"
+path = "src/bin/until_claude.rs"
+
 [dev-dependencies]
 serde_json = "1"

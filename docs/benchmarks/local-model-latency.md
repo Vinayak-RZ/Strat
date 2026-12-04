@@ -19,3 +19,22 @@ DirectML is about 2.5 times faster than CPU for this Parakeet encoder on the 305
 The synthetic tone never crossed Silero's 0.5 speech threshold (`voiced_windows` was 0). That does not change the per-window cost. Moonshine and Parakeet timings are the encoder pass. They do not include the autoregressive token loop, so a finished transcript is a bit slower than the encoder row. The encoder is already under the 250 ms local-finalisation budget for an 8 second Moonshine utterance and under a 0.5 real-time factor for every model here.
 
 Reproduce with the Python 3.11 environment at `D:\Strat\.venv-bench` and `tools/bench_local_models.py`. The raw rows are also in `D:\Strat\logs\model-bench.json`.
+
+## Full speech-to-text, then stop before Claude
+
+`tools/run_until_claude.py` played a 5.16 second Windows TTS clip ("Can you deploy this on premises, and is the security review a risk for us?") through Silero, then Moonshine's encoder and greedy decoder, then `until-claude` in `strat-core`.
+
+Moonshine returned: "Can you deploy this on premises and is the security review a risk for us".
+
+The rules gate labeled that `objection` / high and routed it to `ClaudeFast`. The four prompt layers were built with a 5-minute cache TTL. No HTTP call was made.
+
+| Stage | Time |
+| --- | --- |
+| Silero over the whole clip | 34 ms |
+| Moonshine encoder, first pass | 831 ms |
+| Moonshine decoder, 17 tokens | 2.01 s (first token 255 ms, later tokens about 84 ms each) |
+| Gate and prompt build | under a millisecond |
+
+After one warmup, a second pass of the same clip was not faster: the encoder took 1.86 s and the decoder 1.59 s. So a five-second sentence is becoming text about 1.6–3.5 seconds after the audio is already in memory. That is slower than the 250 ms post-endpoint budget. The encoder-only repeats earlier in this note (about 40 ms for 2 seconds once the session is hot) show the graph can be fast; the autoregressive decoder is what blows the live budget on a sentence this long.
+
+Silero's peak score on this TTS voice was 0.03, so it never opened a speech window. The transcribe step used the whole clip. The per-window cost is still fine. Endpointing on a real microphone still has to be checked, because this voice did not cross 0.5.
