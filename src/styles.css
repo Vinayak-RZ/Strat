@@ -94,6 +94,14 @@ html, body, #root {
   background: #3f9a55;
 }
 
+.listen.paused {
+  color: #8b95a1;
+}
+
+.listen.paused i {
+  background: #8b95a1;
+}
+
 .spacer {
   flex: 1;
 }
@@ -120,6 +128,10 @@ html, body, #root {
 
 .chrome button.pinned {
   color: #3f9a55;
+}
+
+.chrome button.paused {
+  color: #c4554a;
 }
 
 .feed {

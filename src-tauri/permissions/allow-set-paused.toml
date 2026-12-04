@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-set-paused"
+description = "Pause or resume the live listener."
+commands.allow = ["set_paused"]

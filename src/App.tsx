@@ -27,6 +27,7 @@ export function App() {
   const [past, setPast] = useState<LiveCard[]>([]);
   const [bars, setBars] = useState<number[]>(quiet);
   const [pass, setPass] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [glance, setGlance] = useState("listening");
   const shellRef = useRef<HTMLElement>(null);
   const feedRef = useRef<HTMLElement>(null);
@@ -89,6 +90,13 @@ export function App() {
     void getCurrentWindow().startResizeDragging(direction);
   }
 
+  async function toggleRun() {
+    const next = !paused;
+    await invoke("set_paused", { paused: next });
+    setPaused(next);
+    if (next) setBars(quiet);
+  }
+
   async function pin() {
     const next = !pass;
     await getCurrentWindow().setIgnoreCursorEvents(next);
@@ -108,12 +116,20 @@ export function App() {
             <span key={index} style={{ height: `${Math.round(height * 16)}px` }} />
           ))}
         </div>
-        <div className="listen">
+        <div className={paused ? "listen paused" : "listen"}>
           <i />
-          {card.offline ? "Offline" : "Listening"}
+          {paused ? "Paused" : card.offline ? "Offline" : "Listening"}
         </div>
         <div className="spacer" data-tauri-drag-region />
         <div className="chrome">
+          <button
+            className={paused ? "paused" : ""}
+            type="button"
+            onClick={() => void toggleRun()}
+            aria-label={paused ? "Resume" : "Pause"}
+          >
+            {paused ? <Play /> : <PauseMark />}
+          </button>
           <button className={pass ? "pinned" : ""} type="button" onClick={() => void pin()} aria-label="Click through">
             <Pin />
           </button>
@@ -172,6 +188,22 @@ function Logo() {
       <path d="M3 12.5 9 15.5 15 12.5" stroke="#5c6b7a" strokeWidth="1.6" strokeLinecap="round" />
       <path d="M3 9 9 12 15 9" stroke="#5c6b7a" strokeWidth="1.6" strokeLinecap="round" />
       <path d="M3 5.5 9 8.5 15 5.5 9 2.5 3 5.5Z" stroke="#5c6b7a" strokeWidth="1.6" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function PauseMark() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
+      <path d="M4.2 2.4v9.2M9.8 2.4v9.2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function Play() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
+      <path d="M4.2 2.6v8.8L11.2 7 4.2 2.6Z" fill="currentColor" />
     </svg>
   );
 }

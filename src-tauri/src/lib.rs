@@ -27,6 +27,7 @@ struct AppState {
     cancel: Option<CancellationToken>,
     capture: Option<audio::RunningCapture>,
     hud_gen: u64,
+    paused: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -68,6 +69,7 @@ pub fn run() {
             cancel: None,
             capture: None,
             hud_gen: 0,
+            paused: false,
         })))
         .setup(|app| {
             if let Some(window) = app.get_webview_window("hud") {
@@ -113,7 +115,8 @@ pub fn run() {
             stop_audio,
             ort_probe,
             submit_line,
-            transcribe_mic
+            transcribe_mic,
+            set_paused
         ])
         .run(tauri::generate_context!())
         .expect("error while running Strat");
@@ -435,10 +438,19 @@ fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Res
             let frame = &block[offset..offset + strat_core::dsp::FRAME_SAMPLES];
             offset += strat_core::dsp::FRAME_SAMPLES;
             let energy = strat_core::dsp::frame_energy(frame);
-            let loud = energy > 0.0008;
+            let paused = is_paused(app);
+            let loud = !paused && energy > 0.0008;
             meter += 1;
             if meter % 4 == 0 {
-                let _ = app.emit("level", level_bars(energy));
+                let _ = app.emit("level", level_bars(if paused { 0.0 } else { energy }));
+            }
+            if paused {
+                in_speech = false;
+                uttered.clear();
+                pre.clear();
+                speech_n = 0;
+                silence_n = 0;
+                continue;
             }
             if loud {
                 if !in_speech {
@@ -545,6 +557,25 @@ fn ort_probe(parakeet: bool) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+fn set_paused(app: AppHandle, paused: bool) -> bool {
+    let slot = shared(&app);
+    let mut state = slot.lock().expect("state");
+    state.paused = paused;
+    if paused {
+        if let Some(cancel) = state.cancel.take() {
+            cancel.cancel();
+        }
+        state.hud_gen = state.hud_gen.wrapping_add(1);
+    }
+    session::append_log(&format!("{{\"event\":\"paused\",\"value\":{paused}}}"));
+    paused
+}
+
+fn is_paused(app: &AppHandle) -> bool {
+    shared(app).lock().map(|state| state.paused).unwrap_or(false)
+}
+
+#[tauri::command]
 fn stop_audio(app: AppHandle) -> Result<(), String> {
     let slot = shared(&app);
     let mut state = slot.lock().map_err(|e| e.to_string())?;
@@ -554,6 +585,9 @@ fn stop_audio(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Result<String, String> {
+    if is_paused(&app) && !force {
+        return Ok("paused".into());
+    }
     let speaker = if speaker == "user" { Speaker::User } else { Speaker::Remote };
     let at = now_ms();
     let turn_id = format!("t{at}");
