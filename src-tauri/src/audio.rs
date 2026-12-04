@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -16,6 +17,7 @@ pub struct RunningCapture {
     _loopback: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
     recent_mic: Arc<Mutex<Vec<f32>>>,
+    pub mic_chunks: Option<Receiver<Vec<f32>>>,
     pub mic_name: String,
     pub loopback_name: String,
     pub loopback_error: Option<String>,
@@ -95,6 +97,7 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
     let stop_worker = stop.clone();
     let recent_mic = Arc::new(Mutex::new(Vec::<f32>::new()));
     let recent_worker = recent_mic.clone();
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
     let dump_user = dump_dir.map(|d| d.join("user.wav"));
     let dump_remote = dump_dir.map(|d| d.join("remote.wav"));
     let worker = thread::spawn(move || {
@@ -107,6 +110,7 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
             dump_user,
             dump_remote,
             recent_worker,
+            chunk_tx,
         );
     });
 
@@ -116,6 +120,7 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
         _loopback: loop_stream,
         worker: Some(worker),
         recent_mic,
+        mic_chunks: Some(chunk_rx),
         mic_name: mic_device.name().unwrap_or_else(|_| "mic".into()),
         loopback_name,
         loopback_error,
@@ -209,6 +214,7 @@ fn run_clock(
     dump_user: Option<std::path::PathBuf>,
     dump_remote: Option<std::path::PathBuf>,
     recent_mic: Arc<Mutex<Vec<f32>>>,
+    chunk_tx: Sender<Vec<f32>>,
 ) {
     let mut clock = LoopbackClock::default();
     let mut user_pcm = Vec::new();
@@ -220,6 +226,7 @@ fn run_clock(
         drain(&mut remote, &mut loop_buf);
         let mic_16 = to_16k(&mic_buf, mic_rate);
         remember_mic(&recent_mic, &mic_16);
+        let _ = chunk_tx.send(mic_16.clone());
         let loop_16 = to_16k(&loop_buf, loop_rate);
         mic_buf.clear();
         loop_buf.clear();
@@ -307,6 +314,13 @@ fn to_16k(input: &[f32], rate: u32) -> Vec<f32> {
         out.push(a + (b - a) * frac);
     }
     out
+}
+
+pub fn write_live_wav(path: &Path, samples: &[f32]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    write_wav(path, samples).map_err(|err| err.to_string())
 }
 
 fn write_wav(path: &Path, samples: &[f32]) -> std::io::Result<()> {

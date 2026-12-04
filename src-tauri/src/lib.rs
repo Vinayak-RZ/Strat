@@ -60,7 +60,7 @@ pub fn run() {
             long_sparse: false,
             cloud_stt: false,
             parakeet: false,
-            click_through: false,
+            click_through: true,
             visible: true,
             cancel: None,
             capture: None,
@@ -81,11 +81,15 @@ pub fn run() {
             ));
             let dump = session::data_root().join("fixtures").join("p0b");
             match audio::start_capture(Some(&dump)) {
-                Ok(capture) => {
+                Ok(mut capture) => {
+                    let chunks = capture.mic_chunks.take();
                     let slot = shared(app.handle());
                     let mut state = slot.lock().expect("state");
                     state.capture = Some(capture);
                     drop(state);
+                    if let Some(chunks) = chunks {
+                        spawn_ear(app.handle().clone(), chunks);
+                    }
                 }
                 Err(err) => session::append_log(&format!("{{\"event\":\"mic_start\",\"error\":\"{err}\"}}")),
             }
@@ -116,13 +120,13 @@ fn shared(app: &AppHandle) -> Arc<Mutex<AppState>> {
 }
 
 fn harden(window: &WebviewWindow) {
-    let _ = window.set_ignore_cursor_events(false);
+    let _ = window.set_ignore_cursor_events(true);
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
             GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE,
-            WS_EX_NOREDIRECTIONBITMAP,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
         };
         if let Ok(hwnd) = window.hwnd() {
             let hwnd = hwnd.0 as windows_sys::Win32::Foundation::HWND;
@@ -132,7 +136,7 @@ fn harden(window: &WebviewWindow) {
                 SetWindowLongPtrW(
                     hwnd,
                     GWL_EXSTYLE,
-                    style | WS_EX_NOREDIRECTIONBITMAP as isize,
+                    style | WS_EX_NOACTIVATE as isize | WS_EX_NOREDIRECTIONBITMAP as isize,
                 );
                 SetWindowPos(
                     hwnd,
@@ -353,6 +357,101 @@ async fn transcribe_mic(app: AppHandle) -> Result<String, String> {
     let sent = text.clone();
     inject_turn(app, text, "remote".into(), false)?;
     Ok(sent)
+}
+
+fn spawn_ear(app: AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) {
+    std::thread::spawn(move || {
+        if let Err(err) = ear_loop(&app, chunks) {
+            session::append_log(&format!(
+                "{{\"event\":\"ear\",\"error\":\"{}\"}}",
+                err.replace('"', "'")
+            ));
+        }
+    });
+}
+
+fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Result<(), String> {
+    let python = std::env::var("STRAT_PYTHON")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(r"D:\Strat\.venv-bench\Scripts\python.exe"));
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/transcribe_wav.py");
+    let mut child = std::process::Command::new(python)
+        .arg(&script)
+        .arg("--serve")
+        .current_dir(script.parent().unwrap_or(std::path::Path::new(".")))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let mut stdin = child.stdin.take().ok_or("transcriber stdin")?;
+    let mut stdout = std::io::BufReader::new(child.stdout.take().ok_or("transcriber stdout")?);
+    let mut ready = String::new();
+    std::io::BufRead::read_line(&mut stdout, &mut ready).map_err(|err| err.to_string())?;
+    let mut uttered = Vec::<f32>::new();
+    let mut pre = Vec::<f32>::new();
+    let mut in_speech = false;
+    let mut speech_n = 0usize;
+    let mut silence_n = 0usize;
+    while let Ok(block) = chunks.recv() {
+        let mut offset = 0;
+        while offset + strat_core::dsp::FRAME_SAMPLES <= block.len() {
+            let frame = &block[offset..offset + strat_core::dsp::FRAME_SAMPLES];
+            offset += strat_core::dsp::FRAME_SAMPLES;
+            let loud = strat_core::dsp::frame_energy(frame) > 0.0008;
+            if loud {
+                if !in_speech {
+                    in_speech = true;
+                    uttered.extend_from_slice(&pre);
+                }
+                uttered.extend_from_slice(frame);
+                speech_n += frame.len();
+                silence_n = 0;
+            } else if in_speech {
+                uttered.extend_from_slice(frame);
+                silence_n += frame.len();
+                if silence_n >= 8_000 && speech_n >= 8_000 {
+                    let audio = std::mem::take(&mut uttered);
+                    finish_utterance(app, &mut stdin, &mut stdout, &audio)?;
+                    in_speech = false;
+                    speech_n = 0;
+                    silence_n = 0;
+                }
+            } else {
+                pre.extend_from_slice(frame);
+                if pre.len() > 4_800 {
+                    let extra = pre.len() - 4_800;
+                    pre.drain(..extra);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    Ok(())
+}
+
+fn finish_utterance(
+    app: &AppHandle,
+    stdin: &mut impl std::io::Write,
+    stdout: &mut impl std::io::BufRead,
+    audio: &[f32],
+) -> Result<(), String> {
+    let path = session::data_root()
+        .join("fixtures")
+        .join("p0b")
+        .join(format!("live-{}.wav", now_ms()));
+    audio::write_live_wav(&path, audio)?;
+    use std::io::Write;
+    writeln!(stdin, "{}", path.display()).map_err(|err| err.to_string())?;
+    stdin.flush().map_err(|err| err.to_string())?;
+    let mut line = String::new();
+    stdout.read_line(&mut line).map_err(|err| err.to_string())?;
+    let text = line.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let _ = inject_turn(app.clone(), text.to_string(), "remote".into(), false);
+    Ok(())
 }
 
 fn transcribe_wav(path: &std::path::Path) -> Result<String, String> {

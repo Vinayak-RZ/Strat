@@ -11,12 +11,7 @@ from tokenizers import Tokenizer
 from stream_ab import MODELS, decode, load_wav, pad80
 
 
-def main() -> None:
-    if len(sys.argv) < 2:
-        raise SystemExit("usage: transcribe_wav.py <file.wav>")
-    pcm = load_wav(Path(sys.argv[1]))
-    if len(pcm) < 16_000:
-        raise SystemExit("audio shorter than one second")
+def load_models():
     encoder = ort.InferenceSession(
         str(MODELS / "stt" / "moonshine-small-streaming-en" / "encoder_model_quantized.onnx"),
         providers=["CPUExecutionProvider"],
@@ -26,9 +21,37 @@ def main() -> None:
         providers=["CPUExecutionProvider"],
     )
     tokenizer = Tokenizer.from_file(str(MODELS / "stt" / "moonshine-small-streaming-en" / "tokenizer.json"))
+    return encoder, decoder, tokenizer
+
+
+def transcribe_file(path: Path, encoder, decoder, tokenizer) -> str:
+    pcm = load_wav(path)
+    if len(pcm) < 8_000:
+        return ""
     hidden = encoder.run(None, {"input_values": pad80(pcm)[None, :]})[0]
     text, _decode_ms = decode(hidden, decoder, tokenizer)
-    print(text)
+    return text
+
+
+def serve() -> None:
+    encoder, decoder, tokenizer = load_models()
+    print("ready", flush=True)
+    for line in sys.stdin:
+        path = Path(line.strip().strip('"'))
+        if not path.is_file():
+            print("", flush=True)
+            continue
+        print(transcribe_file(path, encoder, decoder, tokenizer), flush=True)
+
+
+def main() -> None:
+    if "--serve" in sys.argv:
+        serve()
+        return
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: transcribe_wav.py <file.wav>")
+    encoder, decoder, tokenizer = load_models()
+    print(transcribe_file(Path(sys.argv[1]), encoder, decoder, tokenizer))
 
 
 if __name__ == "__main__":

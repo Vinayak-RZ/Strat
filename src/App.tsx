@@ -17,9 +17,6 @@ const empty: HudCardView = {
 export function App() {
   const [card, setCard] = useState<HudCardView>(empty);
   const [status, setStatus] = useState("listening");
-  const [line, setLine] = useState("");
-  const [note, setNote] = useState("");
-
   useEffect(() => {
     const unlisten = listen<HudCardView>("hud", (event) => {
       const next = {
@@ -34,29 +31,6 @@ export function App() {
     };
   }, []);
 
-  async function sendLine() {
-    const text = line.trim();
-    if (!text) return;
-    setNote("sending");
-    try {
-      const result = await invoke<string>("submit_line", { text, speaker: "remote" });
-      setNote(result);
-      setLine("");
-    } catch (err) {
-      setNote(String(err));
-    }
-  }
-
-  async function sendMic() {
-    setNote("mic");
-    try {
-      const result = await invoke<string>("transcribe_mic");
-      setNote(result);
-    } catch (err) {
-      setNote(String(err));
-    }
-  }
-
   return (
     <main className={card.empty ? "hud idle" : "hud"}>
       <div className="drag" data-tauri-drag-region />
@@ -64,7 +38,7 @@ export function App() {
         <p className="quiet">
           {card.offline
             ? "Offline. Local notes stay here."
-            : "Listening. Speak, then press Send mic. Or type their line."}
+            : "Listening."}
         </p>
       ) : (
         <article>
@@ -77,24 +51,6 @@ export function App() {
           </footer>
         </article>
       )}
-      <form
-        className="intake"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void sendLine();
-        }}
-      >
-        <input
-          value={line}
-          placeholder="What they just said"
-          onChange={(event) => setLine(event.target.value)}
-        />
-        <button type="submit">Send</button>
-        <button type="button" onClick={() => void sendMic()}>
-          Send mic
-        </button>
-      </form>
-      <p className="note">{note}</p>
       <span className="sr">{status}</span>
     </main>
   );
