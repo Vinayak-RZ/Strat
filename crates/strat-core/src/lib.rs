@@ -1,6 +1,7 @@
 //! Portable Strat core. Windows audio devices, ONNX, and the HUD window live in `src-tauri`.
 
 pub mod asr;
+pub mod decision;
 pub mod dsp;
 pub mod eval;
 pub mod gate;

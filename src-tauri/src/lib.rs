@@ -1,5 +1,6 @@
 pub mod audio;
 mod claude;
+mod decision;
 pub mod endurance;
 pub mod ort_engine;
 mod session;
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use strat_core::gate::RulesGate;
 use strat_core::knowledge::{build_snapshot, SourceFile};
+use strat_core::decision::Bucket;
 use strat_core::reasoning::{build_layers, parse_card, route_profile, Inflight};
 use strat_core::telemetry::SessionReport;
 use strat_core::types::{Speaker, Utterance};
@@ -698,6 +700,20 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
     let session_id = state.session_id.clone();
     drop(state);
 
+    let line = decision.merged_text.clone();
+    let judged = if force {
+        Bucket::Send
+    } else {
+        strat_core::decision::bucket(&line)
+    };
+    session::append_log(&format!(
+        "{{\"event\":\"decision\",\"turn_id\":\"{turn_id}\",\"bucket\":\"{judged:?}\"}}"
+    ));
+    if judged == Bucket::Skip {
+        show_settled(&app, cloud, "Found a point. Not worth sending.");
+        return Ok("skip".into());
+    }
+
     let files = folder.as_deref().map(read_folder).unwrap_or_default();
     let snap = build_snapshot(&files, &["md", "txt"]);
     let layers = build_layers(
@@ -721,7 +737,6 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         let slot = shared(&app);
         let mut state = slot.lock().map_err(|e| e.to_string())?;
         state.cancel = Some(cancel.clone());
-        state.report.claude_calls += 1;
         state.hud_gen = state.hud_gen.wrapping_add(1);
         state.hud_gen
     };
@@ -734,11 +749,40 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         empty: false,
         offline: key.is_none(),
         cloud_stt: cloud,
-        status: "Found a good point. Sending the request.".into(),
+        status: if judged == Bucket::Ask {
+            "Found a point.".into()
+        } else {
+            "Found a good point. Sending the request.".into()
+        },
         working: true,
     };
     emit_current(&app, gen, asking);
     tauri::async_runtime::spawn(async move {
+        if judged == Bucket::Ask {
+            let verdict = match session::resolve_secret("groq", "GROQ_API_KEY") {
+                Ok(key) => decision::allow(&key, &line).await,
+                Err(_) => Ok(false),
+            };
+            match verdict {
+                Ok(true) => {}
+                Ok(false) => {
+                    session::append_log(&format!(
+                        "{{\"event\":\"decision\",\"turn_id\":\"{turn_id}\",\"verdict\":\"skip\"}}"
+                    ));
+                    emit_current(&app2, gen, settled(cloud, "Not worth sending."));
+                    return;
+                }
+                Err(err) => {
+                    log_claude_problem(&turn_id, &err);
+                    emit_current(&app2, gen, settled(cloud, "The decision did not come back."));
+                    return;
+                }
+            }
+        }
+        if let Ok(mut state) = shared(&app2).lock() {
+            state.report.claude_calls += 1;
+        }
+        emit_current(&app2, gen, settled_working(cloud, "Found a good point. Sending the request."));
         let app_stream = app2.clone();
         let spoken = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let spoken_cb = spoken.clone();
@@ -836,6 +880,40 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         }
     });
     Ok(decision.event_type)
+}
+
+fn show_settled(app: &AppHandle, cloud: bool, status: &str) {
+    let gen = {
+        let slot = shared(app);
+        let Ok(mut state) = slot.lock() else { return };
+        if let Some(cancel) = state.cancel.take() {
+            cancel.cancel();
+        }
+        state.hud_gen = state.hud_gen.wrapping_add(1);
+        state.hud_gen
+    };
+    emit_current(app, gen, settled(cloud, status));
+}
+
+fn settled(cloud: bool, status: &str) -> HudEvent {
+    HudEvent {
+        headline: String::new(),
+        answer: String::new(),
+        talking_point: String::new(),
+        source_ref: String::new(),
+        confidence: String::new(),
+        empty: false,
+        offline: false,
+        cloud_stt: cloud,
+        status: status.into(),
+        working: false,
+    }
+}
+
+fn settled_working(cloud: bool, status: &str) -> HudEvent {
+    let mut event = settled(cloud, status);
+    event.working = true;
+    event
 }
 
 fn emit_current(app: &AppHandle, gen: u64, event: HudEvent) {
