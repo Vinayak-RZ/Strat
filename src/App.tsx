@@ -61,7 +61,11 @@ export function App() {
     <main className={card.empty ? "hud idle" : "hud"}>
       <div className="drag" data-tauri-drag-region />
       {card.empty ? (
-        <p className="quiet">{card.offline ? "Offline. Local notes stay here." : ""}</p>
+        <p className="quiet">
+          {card.offline
+            ? "Offline. Local notes stay here."
+            : "Listening. Speak, then press Send mic. Or type their line."}
+        </p>
       ) : (
         <article>
           <h1>{card.headline}</h1>

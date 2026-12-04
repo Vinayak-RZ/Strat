@@ -79,6 +79,16 @@ pub fn run() {
                 "{{\"event\":\"start\",\"session\":\"boot\",\"models\":{}}}",
                 session::model_status()
             ));
+            let dump = session::data_root().join("fixtures").join("p0b");
+            match audio::start_capture(Some(&dump)) {
+                Ok(capture) => {
+                    let slot = shared(app.handle());
+                    let mut state = slot.lock().expect("state");
+                    state.capture = Some(capture);
+                    drop(state);
+                }
+                Err(err) => session::append_log(&format!("{{\"event\":\"mic_start\",\"error\":\"{err}\"}}")),
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
