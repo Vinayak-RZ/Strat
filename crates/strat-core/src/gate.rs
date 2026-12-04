@@ -2,11 +2,47 @@ use crate::types::{GateDecision, GateRoute, Speaker, Utterance};
 
 const ACKS: &[&str] = &[
     "yeah", "yep", "yes", "uh-huh", "uh huh", "mm-hmm", "mmhmm", "got it", "makes sense", "okay",
-    "ok", "right", "sure", "thanks", "thank you", "cool", "alright",
+    "ok", "right", "sure", "thanks", "thank you", "cool", "alright", "hello", "hi", "hey",
 ];
 
 const BURST_MS: u64 = 1_500;
 const DEDUPE_MS: u64 = 8_000;
+
+const DANGLING: &[&str] = &[
+    "a", "an", "the", "to", "of", "in", "on", "for", "with", "and", "or", "but", "so", "because",
+    "if", "that", "this", "what", "how", "why", "when", "where", "who", "which", "about", "into",
+    "from", "at", "is", "are", "was", "were", "be", "been", "as", "by", "your", "their", "our",
+];
+
+/// A line the speaker has not finished. Claude should not see it yet.
+pub fn is_open_fragment(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(trimmed.chars().last(), Some('.' | '?' | '!')) {
+        return false;
+    }
+    let last = trimmed
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    DANGLING.contains(&last.as_str())
+}
+
+/// Join a held fragment with the next slice. The bool is true while the sentence is still open.
+pub fn fold_fragment(held: &str, next: &str) -> (String, bool) {
+    let combined = match (held.trim(), next.trim()) {
+        ("", "") => String::new(),
+        ("", next) => next.to_string(),
+        (held, "") => held.to_string(),
+        (held, next) => format!("{held} {next}"),
+    };
+    let open = is_open_fragment(&combined);
+    (combined, open)
+}
 
 #[derive(Debug, Default)]
 pub struct RulesGate {
@@ -235,6 +271,18 @@ mod tests {
         gate.push(utt(Speaker::User, "I'll send the SOC2 brief", 3_000), 3_000);
         let commitment = gate.flush(5_000);
         assert_eq!(commitment[0].route, GateRoute::UpdateSessionState);
+    }
+
+    #[test]
+    fn holds_an_unfinished_line_until_the_sentence_is_whole() {
+        assert!(is_open_fragment("What are the"));
+        assert!(is_open_fragment("Okay so I asked for a question but"));
+        assert!(!is_open_fragment("What are the process lines in chemical"));
+        assert!(!is_open_fragment("Can you deploy on-prem?"));
+
+        let (joined, open) = fold_fragment("What are the", "process lines in chemical");
+        assert!(!open);
+        assert_eq!(joined, "What are the process lines in chemical");
     }
 
     #[test]

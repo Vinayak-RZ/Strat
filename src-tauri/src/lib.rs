@@ -28,6 +28,8 @@ struct AppState {
     capture: Option<audio::RunningCapture>,
     hud_gen: u64,
     paused: bool,
+    held_line: String,
+    held_at_ms: u64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -70,6 +72,8 @@ pub fn run() {
             capture: None,
             hud_gen: 0,
             paused: false,
+            held_line: String::new(),
+            held_at_ms: 0,
         })))
         .setup(|app| {
             if let Some(window) = app.get_webview_window("hud") {
@@ -463,7 +467,7 @@ fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Res
             } else if in_speech {
                 uttered.extend_from_slice(frame);
                 silence_n += frame.len();
-                let long_enough = silence_n >= 8_000 && speech_n >= 8_000;
+                let long_enough = silence_n >= 19_200 && speech_n >= 8_000;
                 let too_long = speech_n >= 16_000 * 12;
                 if long_enough || too_long {
                     let audio = std::mem::take(&mut uttered);
@@ -507,8 +511,38 @@ fn finish_utterance(app: &AppHandle, ear: &mut Transcriber, audio: &[f32]) -> Re
     if text.is_empty() {
         return Ok(());
     }
-    let _ = inject_turn(app.clone(), text.to_string(), "remote".into(), false);
+    let Some(ready) = take_ready_line(app, text) else {
+        return Ok(());
+    };
+    let _ = inject_turn(app.clone(), ready, "remote".into(), false);
     Ok(())
+}
+
+const HOLD_MS: u64 = 8_000;
+
+fn take_ready_line(app: &AppHandle, text: &str) -> Option<String> {
+    let slot = shared(app);
+    let mut state = slot.lock().expect("state");
+    if state.paused {
+        state.held_line.clear();
+        return None;
+    }
+    let now = now_ms();
+    let held = if !state.held_line.is_empty() && now.saturating_sub(state.held_at_ms) <= HOLD_MS {
+        state.held_line.clone()
+    } else {
+        String::new()
+    };
+    let (combined, open) = strat_core::gate::fold_fragment(&held, text);
+    if open {
+        let words = combined.split_whitespace().count();
+        session::append_log(&format!("{{\"event\":\"hold\",\"words\":{words}}}"));
+        state.held_line = combined;
+        state.held_at_ms = now;
+        return None;
+    }
+    state.held_line.clear();
+    Some(combined)
 }
 
 fn transcribe_wav(path: &std::path::Path) -> Result<String, String> {
@@ -566,6 +600,7 @@ fn set_paused(app: AppHandle, paused: bool) -> bool {
             cancel.cancel();
         }
         state.hud_gen = state.hud_gen.wrapping_add(1);
+        state.held_line.clear();
     }
     session::append_log(&format!("{{\"event\":\"paused\",\"value\":{paused}}}"));
     paused
