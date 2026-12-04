@@ -65,26 +65,24 @@ export function App() {
     const header = shellRef.current?.querySelector("header");
     const feed = feedRef.current;
     if (!header || !feed || manual.current) return;
-    const height = Math.min(680, Math.max(120, header.offsetHeight + feed.scrollHeight + 28));
+    let content = 0;
+    for (const child of feed.children) content += (child as HTMLElement).offsetHeight;
+    const height = Math.min(760, Math.max(140, header.offsetHeight + content + 36));
+    const win = getCurrentWindow();
     fitting.current = true;
-    void getCurrentWindow()
-      .setSize(new LogicalSize(480, height))
-      .finally(() => {
-        fitting.current = false;
-      });
+    void (async () => {
+      let width = 480;
+      try {
+        const factor = await win.scaleFactor();
+        const size = await win.innerSize();
+        width = Math.min(960, Math.max(300, size.width / factor));
+      } catch {
+        width = 480;
+      }
+      await win.setSize(new LogicalSize(width, height));
+      fitting.current = false;
+    })();
   }, [cards.length, card.answer, card.status, card.talkingPoint, card.working]);
-
-  useEffect(() => {
-    let stop = () => {};
-    void getCurrentWindow()
-      .onResized(() => {
-        if (!fitting.current) manual.current = true;
-      })
-      .then((unlisten) => {
-        stop = unlisten;
-      });
-    return () => stop();
-  }, []);
 
   function beginResize(direction: "East" | "West" | "North" | "South" | "SouthEast") {
     manual.current = true;

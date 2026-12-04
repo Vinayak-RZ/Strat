@@ -9,7 +9,8 @@ html, body, #root {
 
 .shell {
   position: relative;
-  height: 100%;
+  height: calc(100% - 20px);
+  min-height: 0;
   box-sizing: border-box;
   margin: 10px;
   display: flex;
