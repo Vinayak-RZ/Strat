@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -12,9 +12,12 @@ use strat_core::dsp::{frame_energy, speaker_dominates, LoopbackClock, FRAME_SAMP
 pub struct RunningCapture {
     stop: Arc<AtomicBool>,
     // Held so WASAPI keeps the streams open until drop.
-    _mic: cpal::Stream,
-    _loopback: cpal::Stream,
+    _mic: Option<cpal::Stream>,
+    _loopback: Option<cpal::Stream>,
     worker: Option<JoinHandle<()>>,
+    pub mic_name: String,
+    pub loopback_name: String,
+    pub loopback_error: Option<String>,
 }
 
 pub fn input_devices() -> Vec<String> {
@@ -58,18 +61,17 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
 
     let mic_config = mic_device
         .default_input_config()
-        .map_err(|e| e.to_string())?;
-    let loop_config = render.default_input_config().map_err(|e| e.to_string())?;
+        .map_err(|e| format!("mic config: {e}"))?;
 
     let mic_rb = HeapRb::<f32>::new(mic_config.sample_rate().0 as usize * 4);
-    let loop_rb = HeapRb::<f32>::new(loop_config.sample_rate().0 as usize * 4);
+    let loop_rb = HeapRb::<f32>::new(48_000 * 4);
     let (mut mic_prod, mic_cons) = mic_rb.split();
-    let (mut loop_prod, loop_cons) = loop_rb.split();
+    let (loop_prod, loop_cons) = loop_rb.split();
+    // One producer, many device attempts. try_lock skips a callback instead of blocking it.
+    let loop_slot = Arc::new(Mutex::new(Some(loop_prod)));
 
     let mic_channels = mic_config.channels();
-    let loop_channels = loop_config.channels();
     let mic_rate = mic_config.sample_rate().0;
-    let loop_rate = loop_config.sample_rate().0;
 
     let mic_stream = mic_device
         .build_input_stream(
@@ -80,20 +82,13 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
             |err| tracing::warn!(error = %err, "mic stream"),
             None,
         )
-        .map_err(|e| e.to_string())?;
-    let loop_stream = render
-        .build_input_stream(
-            &loop_config.into(),
-            move |data: &[f32], _| {
-                push_mono(&mut loop_prod, data, loop_channels);
-            },
-            |err| tracing::warn!(error = %err, "loopback stream"),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("mic: {e}"))?;
+    let (loop_stream, loop_rate, loopback_name, loopback_error) = open_loopback(&host, &loop_slot);
 
-    mic_stream.play().map_err(|e| e.to_string())?;
-    loop_stream.play().map_err(|e| e.to_string())?;
+    mic_stream.play().map_err(|e| format!("mic play: {e}"))?;
+    if let Some(stream) = &loop_stream {
+        stream.play().map_err(|e| format!("loopback play: {e}"))?;
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = stop.clone();
@@ -105,10 +100,69 @@ pub fn start_capture(dump_dir: Option<&Path>) -> Result<RunningCapture, String> 
 
     Ok(RunningCapture {
         stop,
-        _mic: mic_stream,
+        _mic: Some(mic_stream),
         _loopback: loop_stream,
         worker: Some(worker),
+        mic_name: mic_device.name().unwrap_or_else(|_| "mic".into()),
+        loopback_name,
+        loopback_error,
     })
+}
+
+fn open_loopback<P>(
+    host: &cpal::Host,
+    slot: &Arc<Mutex<Option<P>>>,
+) -> (Option<cpal::Stream>, u32, String, Option<String>)
+where
+    P: Producer<Item = f32> + Send + 'static,
+{
+    let mut errors = Vec::new();
+    let mut devices = Vec::new();
+    if let Some(default) = host.default_output_device() {
+        devices.push(default);
+    }
+    if let Ok(list) = host.output_devices() {
+        devices.extend(list);
+    }
+    for device in devices {
+        let name = device.name().unwrap_or_else(|_| "output".into());
+        let config = match device.default_input_config() {
+            Ok(config) => config,
+            Err(err) => {
+                errors.push(format!("{name}: {err}"));
+                continue;
+            }
+        };
+        let channels = config.channels();
+        let rate = config.sample_rate().0;
+        let slot_cb = Arc::clone(slot);
+        match device.build_input_stream(
+            &config.into(),
+            move |data: &[f32], _| {
+                let Ok(mut guard) = slot_cb.try_lock() else {
+                    return;
+                };
+                if let Some(prod) = guard.as_mut() {
+                    push_mono(prod, data, channels);
+                }
+            },
+            |err| tracing::warn!(error = %err, "loopback stream"),
+            None,
+        ) {
+            Ok(stream) => return (Some(stream), rate, name, None),
+            Err(err) => errors.push(format!("{name}: {err}")),
+        }
+    }
+    (
+        None,
+        48_000,
+        "none".into(),
+        Some(if errors.is_empty() {
+            "no output device".into()
+        } else {
+            errors.join("; ")
+        }),
+    )
 }
 
 impl Drop for RunningCapture {
@@ -166,6 +220,16 @@ fn run_clock(
                 user_pcm.extend_from_slice(mic_frame);
             }
             remote_pcm.extend_from_slice(&remote_frame);
+            // Keep the dump bounded. A full hour at 16 kHz f32 is ~440 MB for two streams.
+            const DUMP_CAP: usize = 16_000 * 30;
+            if user_pcm.len() > DUMP_CAP {
+                let extra = user_pcm.len() - DUMP_CAP;
+                user_pcm.drain(..extra);
+            }
+            if remote_pcm.len() > DUMP_CAP {
+                let extra = remote_pcm.len() - DUMP_CAP;
+                remote_pcm.drain(..extra);
+            }
         }
         thread::sleep(Duration::from_millis(10));
     }

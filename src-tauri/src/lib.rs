@@ -1,5 +1,7 @@
-mod audio;
+pub mod audio;
 mod claude;
+pub mod endurance;
+pub mod ort_engine;
 mod session;
 
 use std::sync::{Arc, Mutex};
@@ -89,7 +91,8 @@ pub fn run() {
             purge_data,
             session_report,
             start_audio,
-            stop_audio
+            stop_audio,
+            ort_probe
         ])
         .run(tauri::generate_context!())
         .expect("error while running Strat");
@@ -319,6 +322,19 @@ fn start_audio(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn ort_probe(parakeet: bool) -> Result<serde_json::Value, String> {
+    let mut hub = ort_engine::OrtHub::load(&session::data_root(), parakeet)?;
+    let probe = hub.probe()?;
+    Ok(serde_json::json!({
+        "silero_ms": probe.silero_ms,
+        "moonshine_encode_ms": probe.moonshine_encode_ms,
+        "minilm_ms": probe.minilm_ms,
+        "parakeet_loaded": probe.parakeet_loaded,
+        "parakeet_error": hub.parakeet_error,
+    }))
+}
+
+#[tauri::command]
 fn stop_audio(app: AppHandle) -> Result<(), String> {
     let slot = shared(&app);
     let mut state = slot.lock().map_err(|e| e.to_string())?;
@@ -404,7 +420,7 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         &at.to_string(),
         long_sparse,
     );
-    let key = session::load_secret("anthropic").ok();
+    let key = session::resolve_secret("anthropic", "ANTHROPIC_API_KEY").ok();
     let app2 = app.clone();
     let cancel = CancellationToken::new();
     {
@@ -459,7 +475,7 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
 }
 
 fn key_missing_or_failed() -> bool {
-    session::load_secret("anthropic").is_err()
+    session::resolve_secret("anthropic", "ANTHROPIC_API_KEY").is_err()
 }
 
 fn extract_json(raw: &str) -> String {

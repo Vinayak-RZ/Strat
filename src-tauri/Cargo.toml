@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Strat stealth HUD"
 edition = "2021"
 license = "MIT"
+default-run = "strat"
 
 [lib]
 name = "strat_lib"
@@ -27,11 +28,22 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["std", "ndarray", "load-dynamic", "directml"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_System_ProcessStatus",
+  "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[[bin]]
+name = "endurance"
+path = "src/bin/endurance.rs"
+
+[[bin]]
+name = "ort-probe"
+path = "src/bin/ort_probe.rs"

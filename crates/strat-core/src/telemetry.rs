@@ -8,6 +8,9 @@ pub struct SessionReport {
     pub cancelled_stale_requests: u32,
     pub useful_insights: u32,
     pub duration_ms: u64,
+    pub ram_mb: f64,
+    pub vram_mb: f64,
+    pub cpu_percent: f64,
 }
 
 impl SessionReport {
@@ -44,6 +47,30 @@ impl SessionReport {
     }
 }
 
+/// 5-minute cache: the first call writes the prefix, later calls inside the window read it.
+/// A gap at or above `ttl_ms` starts a new write. No HTTP.
+pub fn simulate_cache_session(prefix_tokens: u64, suffix_tokens: u64, gap_ms: u64, calls: u32, ttl_ms: u64) -> SessionReport {
+    let mut report = SessionReport {
+        duration_ms: gap_ms.saturating_mul(calls.max(1) as u64),
+        ..SessionReport::default()
+    };
+    let mut since_write = ttl_ms;
+    for _ in 0..calls {
+        report.claude_calls += 1;
+        report.input_tokens += suffix_tokens;
+        report.output_tokens += 80;
+        if since_write >= ttl_ms {
+            report.cache_creation_input_tokens += prefix_tokens;
+            since_write = 0;
+        } else {
+            report.cache_read_input_tokens += prefix_tokens;
+        }
+        since_write = since_write.saturating_add(gap_ms);
+    }
+    report.useful_insights = calls;
+    report
+}
+
 pub fn call_reduction(baseline_calls: u32, gated_calls: u32) -> f64 {
     if baseline_calls == 0 {
         return 0.0;
@@ -67,5 +94,14 @@ mod tests {
         assert!((report.cache_hit_ratio() - 0.8).abs() < 1e-9);
         assert!((report.calls_per_hour() - 8.0).abs() < 1e-9);
         assert!((call_reduction(100, 30) - 0.70).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thirty_minute_cache_stays_warm_after_the_first_write() {
+        let report = simulate_cache_session(4_000, 120, 45_000, 40, 300_000);
+        assert_eq!(report.duration_ms, 1_800_000);
+        assert!(report.cache_hit_ratio() > 0.8, "{}", report.cache_hit_ratio());
+        let cost = report.estimated_cost_usd(3.0, 15.0);
+        assert!(report.cost_per_useful_insight(3.0, 15.0) < cost);
     }
 }

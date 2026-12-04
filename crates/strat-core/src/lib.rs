@@ -2,6 +2,7 @@
 
 pub mod asr;
 pub mod dsp;
+pub mod eval;
 pub mod gate;
 pub mod knowledge;
 pub mod reasoning;

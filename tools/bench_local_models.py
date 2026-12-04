@@ -9,6 +9,7 @@ The timings are.
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -50,6 +51,18 @@ def stats(samples_ms: list[float]) -> dict:
         "min_ms": round(min(samples_ms), 3),
         "max_ms": round(max(samples_ms), 3),
     }
+
+
+def gpu_mem_mb() -> float | None:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        )
+        return float(out.strip().splitlines()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
 
 
 def tone(seconds: float) -> np.ndarray:
@@ -144,7 +157,31 @@ def bench_minilm() -> dict:
     return row
 
 
+def bench_minilm_threads(threads: int) -> dict:
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(ROOT / "gate" / "tokenizer.json"))
+    text = "Can you deploy this on-prem without sending telemetry?"
+    encoded = tok.encode(text)
+    sess = make_session(ROOT / "gate" / "strat-gate-minilm.onnx", False, threads)
+    ids = np.array([encoded.ids], dtype=np.int64)
+    mask = np.ones_like(ids)
+    types = np.zeros_like(ids)
+    feed = {"input_ids": ids, "attention_mask": mask, "token_type_ids": types}
+    for _ in range(3):
+        sess.run(None, feed)
+    times = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        sess.run(None, feed)
+        times.append((time.perf_counter() - t0) * 1000)
+    row = {"model": "minilm_l6_threads", "threads": threads, "provider": sess.get_providers()[0], **stats(times)}
+    print("MINILM_THREADS", json.dumps(row))
+    return row
+
+
 def bench_parakeet(seconds: float, prefer_dml: bool) -> dict:
+    before = gpu_mem_mb()
     pre = make_session(ROOT / "stt" / "parakeet-tdt-0.6b" / "nemo128.onnx", False, 4)
     enc = make_session(
         ROOT / "stt" / "parakeet-tdt-0.6b" / "encoder-model.int8.onnx",
@@ -175,6 +212,11 @@ def bench_parakeet(seconds: float, prefer_dml: bool) -> dict:
     }
     row["rtf"] = round((row["mean_ms"] / 1000) / seconds, 4)
     row["x_realtime"] = round(seconds / (row["mean_ms"] / 1000), 2)
+    after = gpu_mem_mb()
+    row["gpu_mem_before_mb"] = before
+    row["gpu_mem_after_mb"] = after
+    if before is not None and after is not None:
+        row["gpu_mem_delta_mb"] = round(after - before, 1)
     print("PARAKEET", json.dumps(row))
     return row
 
@@ -182,7 +224,7 @@ def bench_parakeet(seconds: float, prefer_dml: bool) -> dict:
 def main() -> None:
     print("onnxruntime", ort.__version__)
     print("providers", ort.get_available_providers())
-    rows = [bench_silero(), bench_minilm()]
+    rows = [bench_silero(), bench_minilm(), bench_minilm_threads(1), bench_minilm_threads(4)]
     for seconds in (2.0, 8.0):
         rows.append(bench_moonshine_encoder(seconds))
     for prefer in (True, False):

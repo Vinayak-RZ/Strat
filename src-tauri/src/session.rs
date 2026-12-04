@@ -86,6 +86,44 @@ pub fn load_secret(account: &str) -> Result<String, String> {
     entry.get_password().map_err(|e| e.to_string())
 }
 
+/// Credential Manager wins. Then the process environment. Then a local `.env` line.
+pub fn resolve_secret(account: &str, env_key: &str) -> Result<String, String> {
+    if let Ok(value) = load_secret(account) {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Ok(value);
+        }
+    }
+    if let Ok(value) = std::env::var(env_key) {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Ok(value);
+        }
+    }
+    if let Some(value) = dotenv_value(env_key) {
+        if !value.is_empty() {
+            return Ok(value);
+        }
+    }
+    Err(format!("missing {account}"))
+}
+
+fn dotenv_value(key: &str) -> Option<String> {
+    let path = std::env::current_dir().ok()?.join(".env");
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once('=')?;
+        if name.trim() == key {
+            return Some(value.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
 pub fn log_path() -> PathBuf {
     let dir = data_root().join("logs");
     let _ = std::fs::create_dir_all(&dir);
@@ -117,7 +155,9 @@ pub fn model_file(kind: &str, name: &str) -> PathBuf {
 pub fn model_status() -> serde_json::Value {
     serde_json::json!({
         "silero": model_file("vad", "silero_vad.onnx").exists(),
-        "moonshine": model_file("stt", "moonshine-small").exists(),
+        "moonshine": model_file("stt", "moonshine-small-streaming-en")
+            .join("encoder_model_quantized.onnx")
+            .exists(),
         "parakeet": model_file("stt", "parakeet-tdt-0.6b").exists(),
         "minilm": model_file("gate", "strat-gate-minilm.onnx").exists(),
         "aec_dll": Path::new("resources").join("webrtc-apm.dll").exists(),
