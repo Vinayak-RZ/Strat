@@ -44,6 +44,7 @@ struct HudEvent {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     session::ensure_layout();
+    let context = session::context_dir().to_string_lossy().to_string();
     tracing_subscriber::fmt()
         .with_env_filter("info")
         .json()
@@ -55,7 +56,7 @@ pub fn run() {
             gate: RulesGate::default(),
             session_id: format!("s{}", now_ms()),
             report: SessionReport::default(),
-            folder: None,
+            folder: Some(context),
             long_sparse: false,
             cloud_stt: false,
             parakeet: false,

@@ -4,9 +4,28 @@ use rusqlite::{params, Connection};
 use strat_core::telemetry::SessionReport;
 
 pub fn data_root() -> PathBuf {
-    std::env::var("STRAT_DATA_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"D:\Strat"))
+    configured_path("STRAT_DATA_ROOT").unwrap_or_else(|_| PathBuf::from(r"D:\Strat"))
+}
+
+/// The one folder whose files are sent to Claude as the session snapshot.
+/// Override with `STRAT_CONTEXT_DIR`. Default is `D:\Strat\context`.
+pub fn context_dir() -> PathBuf {
+    configured_path("STRAT_CONTEXT_DIR").unwrap_or_else(|_| data_root().join("context"))
+}
+
+fn configured_path(key: &str) -> Result<PathBuf, ()> {
+    if let Ok(value) = std::env::var(key) {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    if let Some(value) = dotenv_value(key) {
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    Err(())
 }
 
 pub fn open_db() -> Result<Connection, String> {
@@ -146,6 +165,7 @@ pub fn ensure_layout() {
     for sub in ["models/vad", "models/stt", "models/gate", "cache/docs", "data", "logs", "fixtures/p0b"] {
         let _ = std::fs::create_dir_all(data_root().join(sub));
     }
+    let _ = std::fs::create_dir_all(context_dir());
 }
 
 pub fn model_file(kind: &str, name: &str) -> PathBuf {
