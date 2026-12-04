@@ -11,6 +11,7 @@ pub async fn stream_card(
     api_key: &str,
     layers: &PromptLayers,
     cancel: CancellationToken,
+    mut on_answer: impl FnMut(&str),
 ) -> Result<String, String> {
     let ttl = if layers.ttl == "1h" { "1h" } else { "5m" };
     let cache = |text: &str, enabled: bool| {
@@ -69,6 +70,9 @@ pub async fn stream_card(
             pending = pending[nl + 1..].to_string();
             if let Some(data) = line.strip_prefix("data:") {
                 acc.push_str(&delta_text(data.trim()));
+                if let Some(answer) = partial_answer(&acc) {
+                    on_answer(&answer);
+                }
             }
         }
     }
@@ -77,6 +81,29 @@ pub async fn stream_card(
     } else {
         Ok(acc)
     }
+}
+
+pub fn partial_answer(raw: &str) -> Option<String> {
+    let key = "\"answer\"";
+    let rest = raw.get(raw.find(key)? + key.len()..)?;
+    let start = rest.find('"')? + 1;
+    let body = rest.get(start..)?;
+    let mut out = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push(' '),
+                Some(next) => out.push(next),
+                None => break,
+            }
+        } else if c == '"' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn delta_text(data: &str) -> String {

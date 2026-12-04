@@ -39,6 +39,8 @@ struct HudEvent {
     empty: bool,
     offline: bool,
     cloud_stt: bool,
+    status: String,
+    working: bool,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -60,7 +62,7 @@ pub fn run() {
             long_sparse: false,
             cloud_stt: false,
             parakeet: false,
-            click_through: true,
+            click_through: false,
             visible: true,
             cancel: None,
             capture: None,
@@ -120,7 +122,7 @@ fn shared(app: &AppHandle) -> Arc<Mutex<AppState>> {
 }
 
 fn harden(window: &WebviewWindow) {
-    let _ = window.set_ignore_cursor_events(true);
+    let _ = window.set_ignore_cursor_events(false);
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -215,6 +217,8 @@ fn empty_event(cloud_stt: bool) -> HudEvent {
         empty: true,
         offline: false,
         cloud_stt,
+        status: String::new(),
+        working: false,
     }
 }
 
@@ -359,6 +363,19 @@ async fn transcribe_mic(app: AppHandle) -> Result<String, String> {
     Ok(sent)
 }
 
+fn level_bars(energy: f32) -> [f32; 5] {
+    let amp = (energy.sqrt() * 14.0).clamp(0.0, 1.0);
+    let shape = [0.42, 0.72, 1.0, 0.78, 0.48];
+    let mut bars = [0.16_f32; 5];
+    if amp < 0.04 {
+        return bars;
+    }
+    for (index, weight) in shape.iter().enumerate() {
+        bars[index] = (0.16 + amp * weight).clamp(0.16, 1.0);
+    }
+    bars
+}
+
 fn spawn_ear(app: AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) {
     std::thread::spawn(move || {
         if let Err(err) = ear_loop(&app, chunks) {
@@ -393,12 +410,18 @@ fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Res
     let mut in_speech = false;
     let mut speech_n = 0usize;
     let mut silence_n = 0usize;
+    let mut meter = 0usize;
     while let Ok(block) = chunks.recv() {
         let mut offset = 0;
         while offset + strat_core::dsp::FRAME_SAMPLES <= block.len() {
             let frame = &block[offset..offset + strat_core::dsp::FRAME_SAMPLES];
             offset += strat_core::dsp::FRAME_SAMPLES;
-            let loud = strat_core::dsp::frame_energy(frame) > 0.0008;
+            let energy = strat_core::dsp::frame_energy(frame);
+            let loud = energy > 0.0008;
+            meter += 1;
+            if meter % 4 == 0 {
+                let _ = app.emit("level", level_bars(energy));
+            }
             if loud {
                 if !in_speech {
                     in_speech = true;
@@ -594,9 +617,42 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         state.cancel = Some(cancel.clone());
         state.report.claude_calls += 1;
     }
+    let _ = app.emit(
+        "hud",
+        HudEvent {
+            headline: String::new(),
+            answer: String::new(),
+            talking_point: String::new(),
+            source_ref: String::new(),
+            confidence: String::new(),
+            empty: false,
+            offline: key.is_none(),
+            cloud_stt: cloud,
+            status: "Found a good point. Sending the request.".into(),
+            working: true,
+        },
+    );
     tauri::async_runtime::spawn(async move {
+        let app_stream = app2.clone();
         let result = if let Some(key) = key {
-            claude::stream_card(&key, &layers, cancel).await
+            claude::stream_card(&key, &layers, cancel, move |partial| {
+                let _ = app_stream.emit(
+                    "hud",
+                    HudEvent {
+                        headline: String::new(),
+                        answer: partial.to_string(),
+                        talking_point: String::new(),
+                        source_ref: String::new(),
+                        confidence: String::new(),
+                        empty: false,
+                        offline: false,
+                        cloud_stt: cloud,
+                        status: "Found a good point. Sending the request.".into(),
+                        working: true,
+                    },
+                );
+            })
+            .await
         } else {
             Err("offline".into())
         };
@@ -610,6 +666,8 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
                 empty: false,
                 offline: false,
                 cloud_stt: cloud,
+                status: "Found a good point. Sending the request.".into(),
+                working: false,
             },
             Err(_) => HudEvent {
                 headline: if decision.route == strat_core::types::GateRoute::UpdateSessionState {
@@ -624,6 +682,8 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
                 empty: decision.route != strat_core::types::GateRoute::UpdateSessionState,
                 offline: key_missing_or_failed(),
                 cloud_stt: cloud,
+                status: String::new(),
+                working: false,
             },
         };
         let _ = app2.emit("hud", &event);
