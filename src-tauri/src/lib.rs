@@ -26,6 +26,7 @@ struct AppState {
     visible: bool,
     cancel: Option<CancellationToken>,
     capture: Option<audio::RunningCapture>,
+    hud_gen: u64,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -66,6 +67,7 @@ pub fn run() {
             visible: true,
             cancel: None,
             capture: None,
+            hud_gen: 0,
         })))
         .setup(|app| {
             if let Some(window) = app.get_webview_window("hud") {
@@ -568,7 +570,6 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
     let mut decisions = state.gate.push(utterance, at);
     decisions.extend(state.gate.flush(at + 2_000));
     let Some(decision) = decisions.into_iter().next() else {
-        let _ = app.emit("hud", empty_event(state.cloud_stt));
         return Ok("empty".into());
     };
     let route = format!("{:?}", decision.route);
@@ -590,7 +591,23 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         );
     }
     if route_profile(decision.route) == "none" {
-        let _ = app.emit("hud", empty_event(state.cloud_stt));
+        if decision.route == strat_core::types::GateRoute::UpdateSessionState {
+            let _ = app.emit(
+                "hud",
+                HudEvent {
+                    headline: "Noted locally".into(),
+                    answer: String::new(),
+                    talking_point: String::new(),
+                    source_ref: String::new(),
+                    confidence: String::new(),
+                    empty: false,
+                    offline: false,
+                    cloud_stt: state.cloud_stt,
+                    status: "Noted locally.".into(),
+                    working: false,
+                },
+            );
+        }
         return Ok(decision.event_type);
     }
     if let Some(cancel) = state.cancel.take() {
@@ -631,33 +648,39 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
     let key = session::resolve_secret("anthropic", "ANTHROPIC_API_KEY").ok();
     let app2 = app.clone();
     let cancel = CancellationToken::new();
-    {
+    let gen = {
         let slot = shared(&app);
-    let mut state = slot.lock().map_err(|e| e.to_string())?;
+        let mut state = slot.lock().map_err(|e| e.to_string())?;
         state.cancel = Some(cancel.clone());
         state.report.claude_calls += 1;
-    }
-    let _ = app.emit(
-        "hud",
-        HudEvent {
-            headline: String::new(),
-            answer: String::new(),
-            talking_point: String::new(),
-            source_ref: String::new(),
-            confidence: String::new(),
-            empty: false,
-            offline: key.is_none(),
-            cloud_stt: cloud,
-            status: "Found a good point. Sending the request.".into(),
-            working: true,
-        },
-    );
+        state.hud_gen = state.hud_gen.wrapping_add(1);
+        state.hud_gen
+    };
+    let asking = HudEvent {
+        headline: String::new(),
+        answer: String::new(),
+        talking_point: String::new(),
+        source_ref: String::new(),
+        confidence: String::new(),
+        empty: false,
+        offline: key.is_none(),
+        cloud_stt: cloud,
+        status: "Found a good point. Sending the request.".into(),
+        working: true,
+    };
+    emit_current(&app, gen, asking);
     tauri::async_runtime::spawn(async move {
         let app_stream = app2.clone();
+        let spoken = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let spoken_cb = spoken.clone();
         let result = if let Some(key) = key {
             claude::stream_card(&key, &layers, cancel, move |partial| {
-                let _ = app_stream.emit(
-                    "hud",
+                if let Ok(mut slot) = spoken_cb.lock() {
+                    *slot = partial.to_string();
+                }
+                emit_current(
+                    &app_stream,
+                    gen,
                     HudEvent {
                         headline: String::new(),
                         answer: partial.to_string(),
@@ -676,38 +699,65 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         } else {
             Err("offline".into())
         };
-        let event = match result.and_then(|raw| parse_card(&extract_json(&raw)).map_err(|e| e)) {
-            Ok(card) => HudEvent {
-                headline: card.headline,
-                answer: card.answer,
-                talking_point: card.talking_point,
-                source_ref: card.source_ref,
-                confidence: card.confidence,
-                empty: false,
-                offline: false,
-                cloud_stt: cloud,
-                status: "Found a good point. Sending the request.".into(),
-                working: false,
-            },
-            Err(_) => HudEvent {
-                headline: if decision.route == strat_core::types::GateRoute::UpdateSessionState {
-                    "Noted locally".into()
-                } else {
-                    String::new()
+        if matches!(result.as_deref(), Err(err) if err == "cancelled") {
+            return;
+        }
+        let event = match result {
+            Ok(raw) => match parse_card(&extract_json(&raw)) {
+                Ok(card) => HudEvent {
+                    headline: card.headline,
+                    answer: card.answer,
+                    talking_point: card.talking_point,
+                    source_ref: card.source_ref,
+                    confidence: card.confidence,
+                    empty: false,
+                    offline: false,
+                    cloud_stt: cloud,
+                    status: "Found a good point. Sending the request.".into(),
+                    working: false,
                 },
-                answer: String::new(),
-                talking_point: String::new(),
-                source_ref: String::new(),
-                confidence: String::new(),
-                empty: decision.route != strat_core::types::GateRoute::UpdateSessionState,
-                offline: key_missing_or_failed(),
-                cloud_stt: cloud,
-                status: String::new(),
-                working: false,
+                Err(err) => {
+                    let head: String = raw.chars().take(140).collect();
+                    log_claude_problem(&turn_id, &format!("{err} len={} {head}", raw.len()));
+                    let answer = claude::partial_answer(&raw).unwrap_or_default();
+                    HudEvent {
+                        headline: String::new(),
+                        answer,
+                        talking_point: String::new(),
+                        source_ref: String::new(),
+                        confidence: String::new(),
+                        empty: false,
+                        offline: false,
+                        cloud_stt: cloud,
+                        status: "Found a good point. Sending the request.".into(),
+                        working: false,
+                    }
+                }
             },
+            Err(err) => {
+                log_claude_problem(&turn_id, &err);
+                let answer = spoken.lock().map(|slot| slot.clone()).unwrap_or_default();
+                let status = if answer.is_empty() {
+                    "The request did not come back.".into()
+                } else {
+                    "Found a good point. Sending the request.".into()
+                };
+                HudEvent {
+                    headline: String::new(),
+                    answer,
+                    talking_point: String::new(),
+                    source_ref: String::new(),
+                    confidence: String::new(),
+                    empty: false,
+                    offline: key_missing_or_failed(),
+                    cloud_stt: cloud,
+                    status,
+                    working: false,
+                }
+            }
         };
-        let _ = app2.emit("hud", &event);
-        if !event.empty {
+        emit_current(&app2, gen, event.clone());
+        if !event.answer.is_empty() {
             let slot = shared(&app2);
             let mut state = slot.lock().expect("state");
             state.report.useful_insights += 1;
@@ -717,6 +767,30 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         }
     });
     Ok(decision.event_type)
+}
+
+fn emit_current(app: &AppHandle, gen: u64, event: HudEvent) {
+    let slot = shared(app);
+    let Ok(state) = slot.lock() else { return };
+    if state.hud_gen != gen {
+        return;
+    }
+    drop(state);
+    let _ = app.emit("hud", event);
+}
+
+fn log_claude_problem(turn_id: &str, err: &str) {
+    let mut shown = err.replace(['\\', '"', '\n', '\r'], " ");
+    if let Some(start) = shown.find("sk-ant-") {
+        shown.truncate(start);
+        shown.push_str("redacted");
+    }
+    if shown.len() > 220 {
+        shown.truncate(220);
+    }
+    session::append_log(&format!(
+        "{{\"event\":\"claude\",\"turn_id\":\"{turn_id}\",\"error\":\"{shown}\"}}"
+    ));
 }
 
 fn key_missing_or_failed() -> bool {

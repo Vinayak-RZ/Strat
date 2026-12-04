@@ -39,7 +39,8 @@ pub async fn stream_card(
         }]
     });
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;
     let response = client
@@ -59,27 +60,42 @@ pub async fn stream_card(
     let mut stream = response.bytes_stream();
     let mut acc = String::new();
     let mut pending = String::new();
+    let mut seen = String::new();
     while let Some(chunk) = stream.next().await {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
         let chunk = chunk.map_err(|e| e.to_string())?;
-        pending.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(nl) = pending.find('\n') {
-            let line = pending[..nl].trim().to_string();
-            pending = pending[nl + 1..].to_string();
-            if let Some(data) = line.strip_prefix("data:") {
-                acc.push_str(&delta_text(data.trim()));
-                if let Some(answer) = partial_answer(&acc) {
-                    on_answer(&answer);
-                }
-            }
+        let text = String::from_utf8_lossy(&chunk);
+        if seen.len() < 240 {
+            seen.push_str(&text);
         }
+        pending.push_str(&text);
+        drain_sse(&mut acc, &mut pending, &mut on_answer);
+    }
+    if !pending.trim().is_empty() {
+        pending.push('\n');
+        drain_sse(&mut acc, &mut pending, &mut on_answer);
     }
     if acc.is_empty() {
-        Err("empty claude stream".into())
+        let preview = seen.replace(['\n', '\r', '"'], " ");
+        let preview = preview.chars().take(180).collect::<String>();
+        Err(format!("empty claude stream: {preview}"))
     } else {
         Ok(acc)
+    }
+}
+
+fn drain_sse(acc: &mut String, pending: &mut String, on_answer: &mut impl FnMut(&str)) {
+    while let Some(nl) = pending.find('\n') {
+        let line = pending[..nl].trim().to_string();
+        pending.replace_range(..nl + 1, "");
+        if let Some(data) = line.strip_prefix("data:") {
+            acc.push_str(&delta_text(data.trim()));
+            if let Some(answer) = partial_answer(acc) {
+                on_answer(&answer);
+            }
+        }
     }
 }
 

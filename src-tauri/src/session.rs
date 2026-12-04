@@ -128,7 +128,25 @@ pub fn resolve_secret(account: &str, env_key: &str) -> Result<String, String> {
 }
 
 fn dotenv_value(key: &str) -> Option<String> {
-    let path = std::env::current_dir().ok()?.join(".env");
+    let mut paths = Vec::new();
+    if let Ok(dir) = std::env::current_dir() {
+        paths.push(dir.join(".env"));
+        if let Some(parent) = dir.parent() {
+            paths.push(parent.join(".env"));
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    paths.push(manifest.join(".env"));
+    paths.push(manifest.join("..").join(".env"));
+    for path in paths {
+        if let Some(value) = dotenv_file(&path, key) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn dotenv_file(path: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
         let line = line.trim();
