@@ -22,6 +22,14 @@ const empty: LiveCard = {
 
 const quiet = [0.16, 0.16, 0.16, 0.16, 0.16];
 
+function isDismissal(status: string) {
+  return (
+    status === "Not worth sending." ||
+    status === "Found a point. Not worth sending." ||
+    status === "The decision did not come back."
+  );
+}
+
 export function App() {
   const [card, setCard] = useState<LiveCard>(empty);
   const [past, setPast] = useState<LiveCard[]>([]);
@@ -35,6 +43,8 @@ export function App() {
   const manual = useRef(false);
 
   useEffect(() => {
+    let dismissTimer = 0;
+    let dismissToken = 0;
     const unlistenHud = listen<LiveCard>("hud", (event) => {
       const next = {
         ...empty,
@@ -43,6 +53,23 @@ export function App() {
         status: event.payload.status ?? "",
         working: Boolean(event.payload.working),
       };
+      const token = ++dismissToken;
+      window.clearTimeout(dismissTimer);
+      if (isDismissal(next.status) && !next.answer) {
+        setCard((current) => {
+          if (current.answer && !current.working) {
+            setPast((items) => [...items, current]);
+          }
+          return next;
+        });
+        setGlance("listening");
+        dismissTimer = window.setTimeout(() => {
+          if (dismissToken !== token) return;
+          setCard((current) => (isDismissal(current.status) ? empty : current));
+          setGlance("listening");
+        }, 1800);
+        return;
+      }
       setCard((current) => {
         if (next.working && current.answer && !current.working) {
           setPast((items) => [...items, current]);
@@ -55,6 +82,7 @@ export function App() {
       if (Array.isArray(event.payload)) setBars(event.payload);
     });
     return () => {
+      window.clearTimeout(dismissTimer);
       unlistenHud.then((stop) => stop());
       unlistenLevel.then((stop) => stop());
     };
