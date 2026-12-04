@@ -1,0 +1,12 @@
+---
+description: Which model to use when testing Strat prompts offline, without calling the live Claude API.
+alwaysApply: true
+---
+
+# Offline testing models
+
+When a prompt, card, or gate is tried offline by spawning a subagent, use Composer 2.5 (`composer-2.5`).
+
+Use Claude Haiku 5.5 (`claude-haiku-5-5-thinking-medium`) only for a final or rare confirmation round, after Composer 2.5 has already been run. Do not start offline trials on Haiku.
+
+The shipped app still calls the live API with `claude-haiku-5-5` unless `STRAT_CLAUDE_MODEL` says otherwise. That live default is separate from offline trials.
