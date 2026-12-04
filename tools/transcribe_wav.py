@@ -38,10 +38,13 @@ def serve() -> None:
     print("ready", flush=True)
     for line in sys.stdin:
         path = Path(line.strip().strip('"'))
-        if not path.is_file():
-            print("", flush=True)
-            continue
-        print(transcribe_file(path, encoder, decoder, tokenizer), flush=True)
+        text = ""
+        try:
+            if path.is_file():
+                text = transcribe_file(path, encoder, decoder, tokenizer)
+        except Exception as exc:
+            print(exc, file=sys.stderr, flush=True)
+        print(text.replace("\n", " ").strip(), flush=True)
 
 
 def main() -> None:

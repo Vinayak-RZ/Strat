@@ -387,24 +387,40 @@ fn spawn_ear(app: AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) {
     });
 }
 
-fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Result<(), String> {
+struct Transcriber {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+fn start_transcriber() -> Result<Transcriber, String> {
     let python = std::env::var("STRAT_PYTHON")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from(r"D:\Strat\.venv-bench\Scripts\python.exe"));
     let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tools/transcribe_wav.py");
+    let log_path = session::data_root().join("logs").join("transcriber.err");
+    let err_file = std::fs::File::create(&log_path).map_err(|err| err.to_string())?;
     let mut child = std::process::Command::new(python)
         .arg(&script)
         .arg("--serve")
         .current_dir(script.parent().unwrap_or(std::path::Path::new(".")))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(err_file)
         .spawn()
         .map_err(|err| err.to_string())?;
-    let mut stdin = child.stdin.take().ok_or("transcriber stdin")?;
+    let stdin = child.stdin.take().ok_or("transcriber stdin")?;
     let mut stdout = std::io::BufReader::new(child.stdout.take().ok_or("transcriber stdout")?);
     let mut ready = String::new();
     std::io::BufRead::read_line(&mut stdout, &mut ready).map_err(|err| err.to_string())?;
+    if !ready.starts_with("ready") {
+        return Err(format!("transcriber said {ready}"));
+    }
+    Ok(Transcriber { child, stdin, stdout })
+}
+
+fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Result<(), String> {
+    let mut ear = start_transcriber()?;
     let mut uttered = Vec::<f32>::new();
     let mut pre = Vec::<f32>::new();
     let mut in_speech = false;
@@ -433,9 +449,18 @@ fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Res
             } else if in_speech {
                 uttered.extend_from_slice(frame);
                 silence_n += frame.len();
-                if silence_n >= 8_000 && speech_n >= 8_000 {
+                let long_enough = silence_n >= 8_000 && speech_n >= 8_000;
+                let too_long = speech_n >= 16_000 * 12;
+                if long_enough || too_long {
                     let audio = std::mem::take(&mut uttered);
-                    finish_utterance(app, &mut stdin, &mut stdout, &audio)?;
+                    if let Err(err) = finish_utterance(app, &mut ear, &audio) {
+                        session::append_log(&format!(
+                            "{{\"event\":\"ear\",\"error\":\"{}\"}}",
+                            err.replace('"', "'")
+                        ));
+                        let _ = ear.child.kill();
+                        ear = start_transcriber()?;
+                    }
                     in_speech = false;
                     speech_n = 0;
                     silence_n = 0;
@@ -449,26 +474,21 @@ fn ear_loop(app: &AppHandle, chunks: std::sync::mpsc::Receiver<Vec<f32>>) -> Res
             }
         }
     }
-    let _ = child.kill();
+    let _ = ear.child.kill();
     Ok(())
 }
 
-fn finish_utterance(
-    app: &AppHandle,
-    stdin: &mut impl std::io::Write,
-    stdout: &mut impl std::io::BufRead,
-    audio: &[f32],
-) -> Result<(), String> {
+fn finish_utterance(app: &AppHandle, ear: &mut Transcriber, audio: &[f32]) -> Result<(), String> {
     let path = session::data_root()
         .join("fixtures")
         .join("p0b")
         .join(format!("live-{}.wav", now_ms()));
     audio::write_live_wav(&path, audio)?;
     use std::io::Write;
-    writeln!(stdin, "{}", path.display()).map_err(|err| err.to_string())?;
-    stdin.flush().map_err(|err| err.to_string())?;
+    writeln!(ear.stdin, "{}", path.display()).map_err(|err| err.to_string())?;
+    ear.stdin.flush().map_err(|err| err.to_string())?;
     let mut line = String::new();
-    stdout.read_line(&mut line).map_err(|err| err.to_string())?;
+    std::io::BufRead::read_line(&mut ear.stdout, &mut line).map_err(|err| err.to_string())?;
     let text = line.trim();
     if text.is_empty() {
         return Ok(());
