@@ -29,6 +29,9 @@ export function App() {
   const [pass, setPass] = useState(false);
   const [glance, setGlance] = useState("listening");
   const shellRef = useRef<HTMLElement>(null);
+  const feedRef = useRef<HTMLElement>(null);
+  const fitting = useRef(false);
+  const manual = useRef(false);
 
   useEffect(() => {
     const unlistenHud = listen<LiveCard>("hud", (event) => {
@@ -59,24 +62,34 @@ export function App() {
   const cards = card.answer || card.status || card.talkingPoint ? [...past, card] : past;
 
   useEffect(() => {
-    const node = shellRef.current;
-    if (!node) return;
-    let frame = 0;
-    const fit = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const height = Math.min(560, Math.max(118, node.offsetHeight + 20));
-        void getCurrentWindow().setSize(new LogicalSize(480, height));
+    const header = shellRef.current?.querySelector("header");
+    const feed = feedRef.current;
+    if (!header || !feed || manual.current) return;
+    const height = Math.min(680, Math.max(120, header.offsetHeight + feed.scrollHeight + 28));
+    fitting.current = true;
+    void getCurrentWindow()
+      .setSize(new LogicalSize(480, height))
+      .finally(() => {
+        fitting.current = false;
       });
-    };
-    const observer = new ResizeObserver(fit);
-    observer.observe(node);
-    fit();
-    return () => {
-      cancelAnimationFrame(frame);
-      observer.disconnect();
-    };
   }, [cards.length, card.answer, card.status, card.talkingPoint, card.working]);
+
+  useEffect(() => {
+    let stop = () => {};
+    void getCurrentWindow()
+      .onResized(() => {
+        if (!fitting.current) manual.current = true;
+      })
+      .then((unlisten) => {
+        stop = unlisten;
+      });
+    return () => stop();
+  }, []);
+
+  function beginResize(direction: "East" | "West" | "North" | "South" | "SouthEast") {
+    manual.current = true;
+    void getCurrentWindow().startResizeDragging(direction);
+  }
 
   async function pin() {
     const next = !pass;
@@ -114,7 +127,7 @@ export function App() {
           </button>
         </div>
       </header>
-      <section className="feed">
+      <section className="feed" ref={feedRef}>
         {cards.length === 0 ? (
           <p className="waiting">Waiting for a point worth answering.</p>
         ) : null}
@@ -146,6 +159,11 @@ export function App() {
         ))}
       </section>
       <span className="sr">{glance}</span>
+      <div className="grip e" onPointerDown={() => beginResize("East")} />
+      <div className="grip s" onPointerDown={() => beginResize("South")} />
+      <div className="grip se" onPointerDown={() => beginResize("SouthEast")} />
+      <div className="grip w" onPointerDown={() => beginResize("West")} />
+      <div className="grip n" onPointerDown={() => beginResize("North")} />
     </main>
   );
 }

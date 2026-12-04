@@ -1,6 +1,6 @@
 html, body, #root {
   margin: 0;
-  height: auto;
+  height: 100%;
   overflow: hidden;
   background: transparent;
   color: #1c2430;
@@ -8,7 +8,8 @@ html, body, #root {
 }
 
 .shell {
-  height: auto;
+  position: relative;
+  height: 100%;
   box-sizing: border-box;
   margin: 10px;
   display: flex;
@@ -123,7 +124,8 @@ html, body, #root {
 }
 
 .feed {
-  max-height: 380px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   scrollbar-width: none;
   padding: 2px 12px 12px;
@@ -136,6 +138,51 @@ html, body, #root {
   width: 0;
   height: 0;
   display: none;
+}
+
+.grip {
+  position: absolute;
+  z-index: 4;
+}
+
+.grip.e {
+  top: 10px;
+  right: 0;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.grip.w {
+  top: 10px;
+  left: 0;
+  bottom: 10px;
+  width: 8px;
+  cursor: ew-resize;
+}
+
+.grip.s {
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 8px;
+  cursor: ns-resize;
+}
+
+.grip.n {
+  left: 10px;
+  right: 10px;
+  top: 0;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.grip.se {
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
 }
 
 .waiting {
