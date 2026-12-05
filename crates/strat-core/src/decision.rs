@@ -89,7 +89,7 @@ fn is_social(text: &str) -> bool {
 }
 
 /// Default: only high-value client/investor moments should pass.
-pub const DEFAULT_THRESHOLD: f64 = 0.65;
+pub const DEFAULT_THRESHOLD: f64 = 0.40;
 
 /// True when a Decisions probability clears the bar.
 pub fn allow_probability(probability: f64, threshold: f64) -> bool {
@@ -146,9 +146,9 @@ mod tests {
 
     #[test]
     fn threshold_is_strict() {
-        assert!(!allow_probability(0.64, DEFAULT_THRESHOLD));
-        assert!(allow_probability(0.65, DEFAULT_THRESHOLD));
-        assert!(allow_probability(0.82, DEFAULT_THRESHOLD));
+        assert!(!allow_probability(0.39, DEFAULT_THRESHOLD));
+        assert!(allow_probability(0.40, DEFAULT_THRESHOLD));
+        assert!(allow_probability(0.57, DEFAULT_THRESHOLD));
     }
 
     #[test]

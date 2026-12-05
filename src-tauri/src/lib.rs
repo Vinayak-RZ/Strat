@@ -523,6 +523,7 @@ fn finish_utterance(app: &AppHandle, ear: &mut Transcriber, audio: &[f32]) -> Re
     if text.is_empty() {
         return Ok(());
     }
+    session::append_transcript("heard", text);
     let Some(ready) = take_ready_line(app, text) else {
         return Ok(());
     };
@@ -671,6 +672,13 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
             &route,
         );
     }
+    session::append_transcript(
+        match speaker {
+            Speaker::User => "user",
+            Speaker::Remote => "remote",
+        },
+        &decision.merged_text,
+    );
     if route_profile(decision.route) == "none" {
         if decision.route == strat_core::types::GateRoute::UpdateSessionState {
             let _ = app.emit(
@@ -734,7 +742,7 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
     let files = folder.as_deref().map(read_folder).unwrap_or_default();
     let snap = build_snapshot(&files, &["md", "txt", "pdf", "docx"]);
     let mut history = if let Ok(conn) = session::open_db() {
-        session::recent_turns(&conn, &session_id, 8)
+        session::recent_turns(&conn, &session_id, 24)
             .into_iter()
             .map(|turn| TurnRef {
                 turn_id: String::new(),

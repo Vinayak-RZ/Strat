@@ -185,6 +185,37 @@ fn dotenv_file(path: &Path, key: &str) -> Option<String> {
     None
 }
 
+pub fn transcript_path() -> PathBuf {
+    let dir = data_root().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("transcript.txt")
+}
+
+/// Plain running record of what was heard. One line per utterance.
+pub fn append_transcript(speaker: &str, text: &str) {
+    use std::io::Write;
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = transcript_path();
+    let fresh = !path.exists();
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        if fresh {
+            let _ = writeln!(file, "# Strat transcript. Newest lines are at the bottom.");
+        }
+        let _ = writeln!(file, "{stamp} {speaker}: {text}");
+    }
+}
+
 pub fn log_path() -> PathBuf {
     let dir = data_root().join("logs");
     let _ = std::fs::create_dir_all(&dir);
