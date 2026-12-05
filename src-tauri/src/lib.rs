@@ -713,6 +713,8 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         show_settled(&app, cloud, "Found a point. Not worth sending.");
         return Ok("skip".into());
     }
+    // Everything else asks a Decisions model first (force/Send is the only bypass).
+    let needs_ask = judged == Bucket::Ask;
 
     let files = folder.as_deref().map(read_folder).unwrap_or_default();
     let snap = build_snapshot(&files, &["md", "txt"]);
@@ -749,7 +751,7 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         empty: false,
         offline: key.is_none(),
         cloud_stt: cloud,
-        status: if judged == Bucket::Ask {
+        status: if needs_ask {
             "Found a point.".into()
         } else {
             "Found a good point. Sending the request.".into()
@@ -758,19 +760,21 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
     };
     emit_current(&app, gen, asking);
     tauri::async_runtime::spawn(async move {
-        if judged == Bucket::Ask {
-            let verdict = match session::resolve_secret("groq", "GROQ_API_KEY") {
-                Ok(key) => decision::allow(&key, &line).await,
-                Err(_) => Ok(false),
-            };
-            match verdict {
-                Ok(true) => {}
-                Ok(false) => {
+        if needs_ask {
+            match decision::allow(&line).await {
+                Ok(outcome) => {
                     session::append_log(&format!(
-                        "{{\"event\":\"decision\",\"turn_id\":\"{turn_id}\",\"verdict\":\"skip\"}}"
+                        "{{\"event\":\"decision\",\"turn_id\":\"{turn_id}\",\"verdict\":\"{}\",\"probability\":{:.4},\"threshold\":{:.4},\"provider\":\"{}\",\"model\":\"{}\"}}",
+                        if outcome.allow { "send" } else { "skip" },
+                        outcome.probability,
+                        decision::threshold(),
+                        outcome.provider,
+                        outcome.model
                     ));
-                    emit_current(&app2, gen, settled(cloud, "Not worth sending."));
-                    return;
+                    if !outcome.allow {
+                        emit_current(&app2, gen, settled(cloud, "Not worth sending."));
+                        return;
+                    }
                 }
                 Err(err) => {
                     log_claude_problem(&turn_id, &err);

@@ -1,11 +1,11 @@
 /// Whether a finished line should reach the card model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bucket {
-    /// Audio check, greeting, or small talk. Do not call the card API.
+    /// Audio check, greeting, or empty. Do not call the decision or card API.
     Skip,
-    /// A real question, objection, or substantial point.
+    /// Force path or a decision that already approved. Reach Claude.
     Send,
-    /// Not obvious either way. A decision model should judge it.
+    /// Every real line goes here. A Decisions API model must approve.
     Ask,
 }
 
@@ -48,13 +48,8 @@ const SMALL_TALK: &[&str] = &[
     "nice to meet",
 ];
 
-const WORTH: &[&str] = &[
-    "expensive", "price", "cost", "risk", "scrap", "contract", "competitor", "proposal",
-    "timeline", "discount", "budget", "objection",
-];
-
-const QUESTIONS: &[&str] = &["what", "why", "how", "when", "where", "who", "which"];
-
+/// Local pre-filter only. Real substance always becomes `Ask` so a Decisions
+/// model can refuse low-value chatter during a live pitch.
 pub fn bucket(text: &str) -> Bucket {
     let normalized = text
         .split_whitespace()
@@ -66,9 +61,6 @@ pub fn bucket(text: &str) -> Bucket {
     }
     if is_social(&normalized) {
         return Bucket::Skip;
-    }
-    if is_worth(&normalized) {
-        return Bucket::Send;
     }
     Bucket::Ask
 }
@@ -82,27 +74,29 @@ fn is_social(text: &str) -> bool {
         return true;
     }
     words <= 3
-        && ["hello", "hi", "hey", "thanks", "thank you", "good morning", "good afternoon", "good evening"]
-            .iter()
-            .any(|phrase| text == *phrase || text.starts_with(&format!("{phrase} ")))
+        && [
+            "hello",
+            "hi",
+            "hey",
+            "thanks",
+            "thank you",
+            "good morning",
+            "good afternoon",
+            "good evening",
+        ]
+        .iter()
+        .any(|phrase| text == *phrase || text.starts_with(&format!("{phrase} ")))
 }
 
-fn is_worth(text: &str) -> bool {
-    let words = text.split_whitespace().count();
-    if text.contains('?') && words >= 4 {
-        return true;
-    }
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.iter().any(|word| QUESTIONS.contains(word)) && words >= 4 {
-        return true;
-    }
-    if WORTH.iter().any(|word| tokens.contains(word)) {
-        return true;
-    }
-    words >= 8
+/// Default: only high-value client/investor moments should pass.
+pub const DEFAULT_THRESHOLD: f64 = 0.65;
+
+/// True when a Decisions probability clears the bar.
+pub fn allow_probability(probability: f64, threshold: f64) -> bool {
+    probability.is_finite() && probability >= threshold
 }
 
-/// Read a decision-model reply. `true` means send the line to the card model.
+/// Read a chat-model fallback reply. `true` means send the line to the card model.
 pub fn parse_verdict(raw: &str) -> Option<bool> {
     let word = raw
         .split(|c: char| !c.is_ascii_alphabetic())
@@ -129,25 +123,32 @@ mod tests {
     }
 
     #[test]
-    fn a_real_question_is_sent() {
+    fn real_substance_always_asks_first() {
         assert_eq!(
             bucket("What are the process lines in chemical"),
-            Bucket::Send
+            Bucket::Ask
         );
-        assert_eq!(bucket("The price is a security risk"), Bucket::Send);
+        assert_eq!(bucket("The price is a security risk"), Bucket::Ask);
         assert_eq!(
             bucket("We already have SCADA and alerts, what can you do"),
-            Bucket::Send
+            Bucket::Ask
         );
         assert_eq!(
             bucket("how are you handling scrap on the main line today"),
-            Bucket::Send
+            Bucket::Ask
         );
     }
 
     #[test]
     fn a_short_unclear_line_is_left_for_the_decision_model() {
         assert_eq!(bucket("I think so"), Bucket::Ask);
+    }
+
+    #[test]
+    fn threshold_is_strict() {
+        assert!(!allow_probability(0.64, DEFAULT_THRESHOLD));
+        assert!(allow_probability(0.65, DEFAULT_THRESHOLD));
+        assert!(allow_probability(0.82, DEFAULT_THRESHOLD));
     }
 
     #[test]
