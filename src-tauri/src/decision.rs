@@ -2,7 +2,7 @@ use serde_json::json;
 use strat_core::decision::parse_verdict;
 
 pub fn model_id() -> String {
-    std::env::var("STRAT_DECISION_MODEL").unwrap_or_else(|_| "openai/gpt-oss-20b".into())
+    std::env::var("STRAT_DECISION_MODEL").unwrap_or_else(|_| "qwen/qwen3.8-27b".into())
 }
 
 /// One small call. `true` means the line is worth a card.
@@ -10,7 +10,7 @@ pub async fn allow(api_key: &str, line: &str) -> Result<bool, String> {
     let body = json!({
         "model": model_id(),
         "temperature": 0,
-        "max_tokens": 64,
+        "max_tokens": 16,
         "messages": [
             {
                 "role": "system",
@@ -25,6 +25,7 @@ pub async fn allow(api_key: &str, line: &str) -> Result<bool, String> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(4))
         .timeout(std::time::Duration::from_secs(8))
+        .user_agent("strat-decision/0.1")
         .build()
         .map_err(|err| err.to_string())?;
     let response = client
@@ -45,5 +46,13 @@ pub async fn allow(api_key: &str, line: &str) -> Result<bool, String> {
         .pointer("/choices/0/message/content")
         .and_then(|item| item.as_str())
         .unwrap_or("");
+    let content = if content.trim().is_empty() {
+        value
+            .pointer("/choices/0/message/reasoning")
+            .and_then(|item| item.as_str())
+            .unwrap_or("")
+    } else {
+        content
+    };
     parse_verdict(content).ok_or_else(|| format!("decision said {content}"))
 }
