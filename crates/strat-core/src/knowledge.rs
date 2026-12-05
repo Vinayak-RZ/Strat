@@ -166,13 +166,14 @@ pub fn build_snapshot(files: &[SourceFile], allowed_ext: &[&str]) -> Snapshot {
 }
 
 fn snapshot_order(path: &str) -> (u8, String) {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let rank = if path == "index.md" || path == "README.md" || name == "index.md" {
-        0
-    } else if name.eq_ignore_ascii_case("readme.md") && path.matches(['/', '\\']).count() == 0 {
-        0
-    } else {
-        1
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
+    let rank = match name.as_str() {
+        "index.md" | "readme.md" => 0,
+        "context.md" => 1,
+        "sell.md" => 2,
+        "objections.md" => 3,
+        "proof.md" => 4,
+        _ => 5,
     };
     (rank, path.to_string())
 }

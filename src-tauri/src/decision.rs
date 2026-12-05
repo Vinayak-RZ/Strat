@@ -6,10 +6,15 @@ const WORTH_INSTRUCTIONS: &str = "True only if a glanceable strategy card would 
 const TRUE_CRITERIA: &str = "A short strategy card would raise the quality of the next reply in a live client or investor conversation.";
 const FALSE_CRITERIA: &str = "The line is noise, logistics, audio/tech check, small talk, self-narration, or not worth interrupting attention.";
 
+const RESEARCH_INSTRUCTIONS: &str = "True only if a live web lookup would make the reply more current: a named competitor, an industry statistic, a regulation, a market size, or recent news. False when the company pack alone can carry a bold reply.";
+
+const RESEARCH_BAR: f64 = 0.6;
+
 #[derive(Debug, Clone)]
 pub struct DecisionOutcome {
     pub allow: bool,
     pub probability: f64,
+    pub needs_research: bool,
     pub model: String,
     pub provider: String,
 }
@@ -85,6 +90,10 @@ async fn openrouter_decide(api_key: &str, line: &str, bar: f64) -> Result<Decisi
                     "true": TRUE_CRITERIA,
                     "false": FALSE_CRITERIA
                 }
+            },
+            "needs_research": {
+                "type": "noul",
+                "instructions": RESEARCH_INSTRUCTIONS
             }
         }
     });
@@ -113,6 +122,7 @@ async fn openrouter_decide(api_key: &str, line: &str, bar: f64) -> Result<Decisi
         return Ok(DecisionOutcome {
             allow: false,
             probability: 0.0,
+            needs_research: false,
             model,
             provider: "openrouter".into(),
         });
@@ -121,9 +131,14 @@ async fn openrouter_decide(api_key: &str, line: &str, bar: f64) -> Result<Decisi
         .pointer("/answers/worth_card/noul")
         .and_then(|item| item.as_f64())
         .ok_or_else(|| format!("openrouter decision missing noul: {value}"))?;
+    let research = value
+        .pointer("/answers/needs_research/noul")
+        .and_then(|item| item.as_f64())
+        .unwrap_or(0.0);
     Ok(DecisionOutcome {
         allow: allow_probability(probability, bar),
         probability,
+        needs_research: allow_probability(research, RESEARCH_BAR),
         model,
         provider: "openrouter".into(),
     })
@@ -134,11 +149,18 @@ async fn decider_cloud_decide(line: &str, bar: f64) -> Result<DecisionOutcome, S
     let body = json!({
         "model": model,
         "input": state_for(line),
-        "questions": [{
-            "type": "predicate",
-            "name": "worth_card",
-            "instructions": WORTH_INSTRUCTIONS
-        }]
+        "questions": [
+            {
+                "type": "predicate",
+                "name": "worth_card",
+                "instructions": WORTH_INSTRUCTIONS
+            },
+            {
+                "type": "predicate",
+                "name": "needs_research",
+                "instructions": RESEARCH_INSTRUCTIONS
+            }
+        ]
     });
     let client = http_client()?;
     let response = client
@@ -155,13 +177,29 @@ async fn decider_cloud_decide(line: &str, bar: f64) -> Result<DecisionOutcome, S
         return Err(format!("decider.cloud {status}: {text}"));
     }
     let value: serde_json::Value = response.json().await.map_err(|err| err.to_string())?;
-    let probability = value
-        .pointer("/answers/0/probability")
-        .and_then(|item| item.as_f64())
+    let answers = value
+        .get("answers")
+        .and_then(|item| item.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let named = |name: &str| {
+        answers.iter().find_map(|answer| {
+            let matches = answer.get("name").and_then(|item| item.as_str()) == Some(name);
+            if matches {
+                answer.get("probability").and_then(|item| item.as_f64())
+            } else {
+                None
+            }
+        })
+    };
+    let probability = named("worth_card")
+        .or_else(|| answers.first().and_then(|answer| answer.get("probability").and_then(|item| item.as_f64())))
         .ok_or_else(|| format!("decider.cloud missing probability: {value}"))?;
+    let research = named("needs_research").unwrap_or(0.0);
     Ok(DecisionOutcome {
         allow: allow_probability(probability, bar),
         probability,
+        needs_research: allow_probability(research, RESEARCH_BAR),
         model,
         provider: "decider.cloud".into(),
     })
@@ -216,6 +254,7 @@ async fn groq_chat_decide(api_key: &str, line: &str) -> Result<DecisionOutcome, 
     Ok(DecisionOutcome {
         allow,
         probability: if allow { 1.0 } else { 0.0 },
+        needs_research: false,
         model,
         provider: "groq-chat".into(),
     })

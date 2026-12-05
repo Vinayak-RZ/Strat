@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use strat_core::gate::RulesGate;
 use strat_core::knowledge::{build_snapshot, SourceFile};
 use strat_core::decision::Bucket;
-use strat_core::reasoning::{build_layers, parse_card, route_profile, Inflight};
+use strat_core::reasoning::{
+    build_layers, is_echo, is_repeat, parse_card, route_profile, TurnRef,
+};
 use strat_core::telemetry::SessionReport;
 use strat_core::types::{Speaker, Utterance};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
@@ -32,6 +34,10 @@ struct AppState {
     paused: bool,
     held_line: String,
     held_at_ms: u64,
+    last_remote: String,
+    last_remote_at: u64,
+    recent_sent: Vec<(String, u64)>,
+    last_talking: String,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -76,6 +82,10 @@ pub fn run() {
             paused: false,
             held_line: String::new(),
             held_at_ms: 0,
+            last_remote: String::new(),
+            last_remote_at: 0,
+            recent_sent: Vec::new(),
+            last_talking: String::new(),
         })))
         .setup(|app| {
             if let Some(window) = app.get_webview_window("hud") {
@@ -681,26 +691,31 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         }
         return Ok(decision.event_type);
     }
-    if let Some(cancel) = state.cancel.take() {
-        if strat_core::reasoning::should_cancel(
-            &Inflight {
-                turn_id: "previous".into(),
-                priority: "medium".into(),
-            },
-            &decision.priority,
-            &turn_id,
-        ) {
-            cancel.cancel();
-            state.report.cancelled_stale_requests += 1;
-        }
-    }
     let folder = state.folder.clone();
     let long_sparse = state.long_sparse;
     let cloud = state.cloud_stt;
     let session_id = state.session_id.clone();
+    let line = decision.merged_text.clone();
+    if matches!(speaker, Speaker::Remote) {
+        state.last_remote = line.clone();
+        state.last_remote_at = at;
+    }
+    let echo = !force
+        && matches!(speaker, Speaker::User)
+        && is_echo(&line, &state.last_remote, at, state.last_remote_at);
+    let repeat = !force && is_repeat(&line, &state.recent_sent, at);
+    let last_talking = state.last_talking.clone();
+    if echo || repeat {
+        drop(state);
+        show_settled(&app, cloud, "Already covered.");
+        return Ok("repeat".into());
+    }
+    if let Some(cancel) = state.cancel.take() {
+        cancel.cancel();
+        state.report.cancelled_stale_requests += 1;
+    }
     drop(state);
 
-    let line = decision.merged_text.clone();
     let judged = if force {
         Bucket::Send
     } else {
@@ -717,11 +732,30 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
     let needs_ask = judged == Bucket::Ask;
 
     let files = folder.as_deref().map(read_folder).unwrap_or_default();
-    let snap = build_snapshot(&files, &["md", "txt"]);
-    let layers = build_layers(
+    let snap = build_snapshot(&files, &["md", "txt", "pdf", "docx"]);
+    let mut history = if let Ok(conn) = session::open_db() {
+        session::recent_turns(&conn, &session_id, 8)
+            .into_iter()
+            .map(|turn| TurnRef {
+                turn_id: String::new(),
+                speaker: turn.speaker,
+                text: turn.body,
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    if !last_talking.is_empty() {
+        history.push(TurnRef {
+            turn_id: "card".into(),
+            speaker: "card".into(),
+            text: format!("Already suggested: {last_talking}"),
+        });
+    }
+    let mut layers = build_layers(
         &snap.body,
         snap.token_estimate,
-        &[],
+        &history,
         &decision.merged_text,
         match speaker {
             Speaker::User => "user",
@@ -760,14 +794,16 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
     };
     emit_current(&app, gen, asking);
     tauri::async_runtime::spawn(async move {
+        let mut research = false;
         if needs_ask {
             match decision::allow(&line).await {
                 Ok(outcome) => {
                     session::append_log(&format!(
-                        "{{\"event\":\"decision\",\"turn_id\":\"{turn_id}\",\"verdict\":\"{}\",\"probability\":{:.4},\"threshold\":{:.4},\"provider\":\"{}\",\"model\":\"{}\"}}",
+                        "{{\"event\":\"decision\",\"turn_id\":\"{turn_id}\",\"verdict\":\"{}\",\"probability\":{:.4},\"threshold\":{:.4},\"needs_research\":{},\"provider\":\"{}\",\"model\":\"{}\"}}",
                         if outcome.allow { "send" } else { "skip" },
                         outcome.probability,
                         decision::threshold(),
+                        outcome.needs_research,
                         outcome.provider,
                         outcome.model
                     ));
@@ -775,6 +811,7 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
                         emit_current(&app2, gen, settled(cloud, "Not worth sending."));
                         return;
                     }
+                    research = outcome.needs_research;
                 }
                 Err(err) => {
                     log_claude_problem(&turn_id, &err);
@@ -783,15 +820,25 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
                 }
             }
         }
+        if research {
+            layers.layer_d.push_str("\nresearch=yes");
+            session::append_log(&format!(
+                "{{\"event\":\"research\",\"turn_id\":\"{turn_id}\",\"web_search\":true}}"
+            ));
+        }
         if let Ok(mut state) = shared(&app2).lock() {
             state.report.claude_calls += 1;
+            state.recent_sent.push((line.clone(), at));
+            if state.recent_sent.len() > 5 {
+                state.recent_sent.remove(0);
+            }
         }
         emit_current(&app2, gen, settled_working(cloud, "Found a good point. Sending the request."));
         let app_stream = app2.clone();
         let spoken = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let spoken_cb = spoken.clone();
         let result = if let Some(key) = key {
-            claude::stream_card(&key, &layers, cancel, move |partial| {
+            claude::stream_card(&key, &layers, research, cancel, move |partial| {
                 if let Ok(mut slot) = spoken_cb.lock() {
                     *slot = partial.to_string();
                 }
@@ -821,7 +868,11 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
         }
         let event = match result {
             Ok(raw) => match parse_card(&extract_json(&raw)) {
-                Ok(card) => HudEvent {
+                Ok(card) => {
+                    if let Ok(mut state) = shared(&app2).lock() {
+                        state.last_talking = card.talking_point.clone();
+                    }
+                    HudEvent {
                     headline: card.headline,
                     answer: card.answer,
                     talking_point: card.talking_point,
@@ -832,7 +883,8 @@ fn inject_turn(app: AppHandle, text: String, speaker: String, force: bool) -> Re
                     cloud_stt: cloud,
                     status: "Found a good point. Sending the request.".into(),
                     working: false,
-                },
+                }
+                }
                 Err(err) => {
                     let head: String = raw.chars().take(140).collect();
                     log_claude_problem(&turn_id, &format!("{err} len={} {head}", raw.len()));
@@ -949,9 +1001,45 @@ fn key_missing_or_failed() -> bool {
 }
 
 fn extract_json(raw: &str) -> String {
-    if let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}')) {
-        raw[start..=end].to_string()
-    } else {
-        raw.to_string()
+    let mut last = None;
+    let mut depth = 0i32;
+    let mut start = None;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, ch) in raw.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            '}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Some(from) = start {
+                            let slice = &raw[from..=index];
+                            if slice.contains("\"answer\"") {
+                                last = Some(slice.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    last.unwrap_or_else(|| raw.to_string())
 }

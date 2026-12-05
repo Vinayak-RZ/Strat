@@ -143,6 +143,7 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
 }
 
 .feed::-webkit-scrollbar {
@@ -200,6 +201,7 @@ html, body, #root {
   margin: 2px 2px 6px;
   color: #7b8692;
   font-size: 13px;
+  font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
 }
 
 .row {
@@ -214,9 +216,34 @@ html, body, #root {
   line-height: 1.4;
 }
 
-.row svg {
+.dot {
   flex: none;
-  margin-top: 1px;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 99px;
+  background: #8b95a1;
+}
+
+.bar {
+  flex: none;
+  width: 3px;
+  align-self: stretch;
+  border-radius: 99px;
+  background: #c3cad3;
+}
+
+.answer .bar {
+  background: #3f9a55;
+}
+
+.headline {
+  display: block;
+  margin-bottom: 4px;
+  color: #1f6b38;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
 }
 
 .status {
@@ -244,10 +271,16 @@ html, body, #root {
 
 .answer {
   background: #e7f3ea;
-  color: #2f7d45;
-  font-size: 15px;
-  font-weight: 650;
+  color: #245c36;
+  font-size: 14.5px;
+  font-weight: 400;
+  line-height: 1.45;
   letter-spacing: -0.01em;
+}
+
+.say {
+  font-weight: 500;
+  color: #3c4652;
 }
 
 .caret {

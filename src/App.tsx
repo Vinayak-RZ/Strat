@@ -27,7 +27,8 @@ function isDismissal(status: string) {
     status === "Not worth sending." ||
     status === "Found a point. Not worth sending." ||
     status === "The decision did not come back." ||
-    status === "The request did not come back."
+    status === "The request did not come back." ||
+    status === "Already covered."
   );
 }
 
@@ -42,6 +43,8 @@ export function App() {
   const feedRef = useRef<HTMLElement>(null);
   const fitting = useRef(false);
   const manual = useRef(false);
+  const stick = useRef(true);
+  const seen = useRef(0);
 
   useEffect(() => {
     let dismissTimer = 0;
@@ -59,7 +62,7 @@ export function App() {
       if (isDismissal(next.status) && !next.answer) {
         setCard((current) => {
           if (current.answer && !current.working) {
-            setPast((items) => [...items, current]);
+            setPast((items) => [...items, current].slice(-5));
           }
           return next;
         });
@@ -73,7 +76,7 @@ export function App() {
       }
       setCard((current) => {
         if (next.working && current.answer && !current.working) {
-          setPast((items) => [...items, current]);
+          setPast((items) => [...items, current].slice(-5));
         }
         return next;
       });
@@ -111,8 +114,13 @@ export function App() {
       }
       await win.setSize(new LogicalSize(width, height));
       fitting.current = false;
+      if (cards.length > seen.current) stick.current = true;
+      seen.current = cards.length;
+      if (stick.current) {
+        feed.lastElementChild?.scrollIntoView({ block: "end", behavior: "smooth" });
+      }
     })();
-  }, [cards.length, card.answer, card.status, card.talkingPoint, card.working]);
+  }, [cards.length, card.answer, card.status, card.talkingPoint, card.working, card.headline]);
 
   function beginResize(direction: "East" | "West" | "North" | "South" | "SouthEast") {
     manual.current = true;
@@ -170,32 +178,40 @@ export function App() {
           </button>
         </div>
       </header>
-      <section className="feed" ref={feedRef}>
+      <section
+        className="feed"
+        ref={feedRef}
+        onScroll={(event) => {
+          const feed = event.currentTarget;
+          stick.current = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48;
+        }}
+      >
         {cards.length === 0 ? (
           <p className="waiting">Waiting for a point worth answering.</p>
         ) : null}
         {cards.map((item, index) => (
           <article key={`${item.sourceRef}-${index}`}>
-            {item.status ? (
+            {item.status && (item.working || !item.answer) ? (
               <div className="row status">
-                <Spark />
+                <i className="dot" />
                 <span>{item.status}</span>
                 {item.working ? <i className="spin" /> : null}
               </div>
             ) : null}
             {item.answer ? (
               <div className="row answer">
-                <Bolt />
+                <i className="bar" />
                 <span>
+                  {item.headline ? <strong className="headline">{item.headline}</strong> : null}
                   {item.answer}
                   {item.working ? <i className="caret" /> : null}
                 </span>
               </div>
             ) : null}
             {item.talkingPoint && !item.working ? (
-              <div className="row">
-                <ListIcon />
-                <span>Follow up: {item.talkingPoint}</span>
+              <div className="row say">
+                <i className="bar" />
+                <span>Say: {item.talkingPoint}</span>
               </div>
             ) : null}
           </article>
@@ -242,30 +258,6 @@ function Pin() {
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
       <path d="M8.2 1.8 12.2 5.8 8.7 6.6 7.4 10.8 3.2 6.6 7.4 5.3 8.2 1.8Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
       <path d="M5.2 8.8 2.4 11.6" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function Spark() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
-      <path d="M7 1.2 8.1 5.2 12.2 6.2 8.1 7.3 7 11.4 5.9 7.3 1.8 6.2 5.9 5.2 7 1.2Z" stroke="#8b95a1" strokeWidth="1.2" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function Bolt() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
-      <path d="M8 1.2 3.4 7.6h3.1L5.6 12.8 10.6 6.2H7.4L8 1.2Z" fill="#3f9a55" />
-    </svg>
-  );
-}
-
-function ListIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden>
-      <path d="M2 3.5h10M2 7h10M2 10.5h7" stroke="#8b95a1" strokeWidth="1.3" strokeLinecap="round" />
     </svg>
   );
 }

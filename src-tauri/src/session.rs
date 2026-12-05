@@ -63,6 +63,30 @@ pub fn insert_session(conn: &Connection, id: &str, started_ms: i64) -> Result<()
     Ok(())
 }
 
+pub struct StoredTurn {
+    pub speaker: String,
+    pub body: String,
+}
+
+pub fn recent_turns(conn: &Connection, session_id: &str, limit: i64) -> Vec<StoredTurn> {
+    let mut statement = match conn.prepare(
+        "SELECT speaker, body FROM turns WHERE session_id = ?1 ORDER BY rowid DESC LIMIT ?2",
+    ) {
+        Ok(statement) => statement,
+        Err(_) => return Vec::new(),
+    };
+    let rows = statement.query_map(params![session_id, limit], |row| {
+        Ok(StoredTurn {
+            speaker: row.get(0)?,
+            body: row.get(1)?,
+        })
+    });
+    let Ok(rows) = rows else { return Vec::new() };
+    let mut turns: Vec<StoredTurn> = rows.filter_map(|row| row.ok()).collect();
+    turns.reverse();
+    turns
+}
+
 pub fn insert_turn(
     conn: &Connection,
     turn_id: &str,

@@ -1,0 +1,24 @@
+{"id":"c01","kind":"client","line":"We already have SCADA and alerts. What does Stamped do that we cannot do ourselves?"}
+{"id":"c02","kind":"client","line":"Our team can build this in-house. Why would we pay you?"}
+{"id":"c03","kind":"client","line":"The price is too high for our plant this quarter."}
+{"id":"c04","kind":"client","line":"Where does our plant data live, and who can see it?"}
+{"id":"c05","kind":"client","line":"You are early. Nothing is live on a shop floor yet. Why should we be the first?"}
+{"id":"c06","kind":"client","line":"What if the pilot fails and we have wasted the quarter?"}
+{"id":"c07","kind":"client","line":"How does this sit next to our ERP, MES and maintenance system?"}
+{"id":"c08","kind":"client","line":"Show me a verified rupee saving on a named plant."}
+{"id":"c09","kind":"client","line":"Our operators will not trust a model that changes the line."}
+{"id":"c10","kind":"client","line":"We already get alerts. Alerts are not the problem."}
+{"id":"c11","kind":"client","line":"Can this run if the plant network drops?"}
+{"id":"c12","kind":"client","line":"What do we sign, and how fast can a pilot start?"}
+{"id":"i01","kind":"investor","line":"What is the moat if a bigger automation vendor copies this?"}
+{"id":"i02","kind":"investor","line":"How big is the market you can actually reach in India?"}
+{"id":"i03","kind":"investor","line":"What traction do you have besides a deck?"}
+{"id":"i04","kind":"investor","line":"Why is this team the one that wins plant software?"}
+{"id":"i05","kind":"investor","line":"Who do you lose to, and why do you still win?"}
+{"id":"i06","kind":"investor","line":"Why now, and not three years ago?"}
+{"id":"i07","kind":"investor","line":"What does a good customer pay, and how do you expand the account?"}
+{"id":"i08","kind":"investor","line":"What has to be true for this to be a large company?"}
+{"id":"i09","kind":"investor","line":"How do you get into a plant that already bought SCADA?"}
+{"id":"i10","kind":"investor","line":"What is the risk that plants never let software touch the line?"}
+{"id":"i11","kind":"investor","line":"If the first plant says no, what is the next proof?"}
+{"id":"i12","kind":"investor","line":"Why should we believe the savings story before a verified number exists?"}

@@ -10,6 +10,46 @@ pub fn model_id() -> String {
 pub async fn stream_card(
     api_key: &str,
     layers: &PromptLayers,
+    research: bool,
+    cancel: CancellationToken,
+    mut on_answer: impl FnMut(&str),
+) -> Result<String, String> {
+    if research {
+        let child = cancel.child_token();
+        let kill = child.clone();
+        let parent = cancel.clone();
+        let watchdog = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            if !parent.is_cancelled() {
+                kill.cancel();
+            }
+        });
+        let mut started = false;
+        let result = stream_once(api_key, layers, true, child, |partial| {
+            started = true;
+            on_answer(partial);
+        })
+        .await;
+        watchdog.abort();
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        if started {
+            return result;
+        }
+        if let Ok(text) = &result {
+            if !text.trim().is_empty() {
+                return result;
+            }
+        }
+    }
+    stream_once(api_key, layers, false, cancel, on_answer).await
+}
+
+async fn stream_once(
+    api_key: &str,
+    layers: &PromptLayers,
+    research: bool,
     cancel: CancellationToken,
     mut on_answer: impl FnMut(&str),
 ) -> Result<String, String> {
@@ -25,9 +65,9 @@ pub async fn stream_card(
             json!({ "type": "text", "text": text })
         }
     };
-    let body = json!({
+    let mut body = json!({
         "model": model_id(),
-        "max_tokens": 500,
+        "max_tokens": if research { 700 } else { 500 },
         "thinking": { "type": "disabled" },
         "stream": true,
         "system": [
@@ -39,6 +79,13 @@ pub async fn stream_card(
             "content": format!("{}\n{}", layers.layer_c, layers.layer_d)
         }]
     });
+    if research {
+        body["tools"] = json!([{
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 1
+        }]);
+    }
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(30))
